@@ -213,6 +213,10 @@ pub fn draw_letterboxed(
             dst[(y + row) * stride + x * 4..][..fw * 4].copy_from_slice(&src[row * sw as usize * 4..][..fw * 4]);
         }
     } else {
+        // No bars or row padding: write the scaled window straight to the encoder.
+        if (fw, fh) == (ow, oh) && stride == fw * 4 {
+            return scale(src, sw, sh, &mut dst[..fh * stride], fw as u32, fh as u32);
+        }
         scratch.resize(fw * fh * 4, 0);
         scale(src, sw, sh, scratch, fw as u32, fh as u32)?;
         for row in 0..fh {
@@ -409,6 +413,15 @@ mod tests {
         }
         // stride padding untouched
         assert_eq!(dst[ow as usize * 4], 9);
+    }
+
+    #[test]
+    fn downscaled_window_fills_tight_encoder_frame_without_scratch() {
+        let mut dst = vec![1; 8 * 6 * 4];
+        let mut scratch = Vec::new();
+        draw_letterboxed(&solid(16, 12, 97), (16, 12), &mut dst, 32, (8, 6), &mut scratch, nn).unwrap();
+        assert!(scratch.is_empty());
+        assert_eq!(dst, solid(8, 6, 97));
     }
 
     #[test]

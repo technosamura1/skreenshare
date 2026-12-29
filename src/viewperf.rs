@@ -92,8 +92,7 @@ impl JitterMeter {
 /// packets and no picture at all.
 pub struct HwWatch {
     errors: u32,
-    packets: u32,
-    pictures: u32,
+    silent: u32,
 }
 
 impl HwWatch {
@@ -101,20 +100,19 @@ impl HwWatch {
     pub const MAX_SILENT_PACKETS: u32 = 40;
 
     pub fn new() -> Self {
-        HwWatch { errors: 0, packets: 0, pictures: 0 }
+        HwWatch { errors: 0, silent: 0 }
     }
 
-    /// One packet went through the decoder: `ok` = no error, `pictures` = how many frames it produced.
-    /// Returns true when the hardware path should be abandoned for the software decoder.
+    /// Count consecutive access units without output, including after a
+    /// successful start. An idle desktop sends no packets and does not count.
     pub fn on_packet(&mut self, ok: bool, pictures: u32) -> bool {
-        self.packets += 1;
-        self.pictures += pictures;
-        if ok {
-            self.errors = 0;
-        } else {
-            self.errors += 1;
-        }
-        self.errors >= Self::MAX_ERRORS || (self.pictures == 0 && self.packets >= Self::MAX_SILENT_PACKETS)
+        self.silent = if pictures > 0 { 0 } else { self.silent.saturating_add(1) };
+        self.errors = if ok { 0 } else { self.errors.saturating_add(1) };
+        self.errors >= Self::MAX_ERRORS || self.silent >= Self::MAX_SILENT_PACKETS
+    }
+
+    pub fn request_key(&self) -> bool {
+        self.silent == 12 || self.errors == 2
     }
 }
 
@@ -228,11 +226,20 @@ mod tests {
         for i in 1..=HwWatch::MAX_SILENT_PACKETS {
             assert_eq!(w.on_packet(true, 0), i == HwWatch::MAX_SILENT_PACKETS);
         }
-        // pictures are coming: silence never triggers
+        // Initial success must not hide a mid-stream stall. Recoverable
+        // gaps ask for a keyframe before abandoning hardware.
         let mut w = HwWatch::new();
-        w.on_packet(true, 1);
-        for _ in 0..100 {
+        for _ in 0..500 {
+            assert!(!w.on_packet(true, 1));
+            assert!(!w.request_key());
+        }
+        for i in 1..=18 {
             assert!(!w.on_packet(true, 0));
+            assert_eq!(w.request_key(), i == 12);
+        }
+        assert!(!w.on_packet(true, 1));
+        for i in 1..=HwWatch::MAX_SILENT_PACKETS {
+            assert_eq!(w.on_packet(true, 0), i == HwWatch::MAX_SILENT_PACKETS);
         }
     }
 

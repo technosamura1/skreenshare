@@ -113,10 +113,10 @@ pub fn text_width(px: f32, text: &str) -> i32 {
     w.round() as i32
 }
 
-const BG: u32 = 0x00_0D_11_18;
-const FG: u32 = 0x00_E8_EA_EE;
-const DIM: u32 = 0x00_9A_A0_AD;
-pub const ACCENT: u32 = 0x00_2F_86_F6;
+const BG: u32 = 0x00_15_1D_2E;
+const FG: u32 = 0x00_F2_F3_F5;
+const DIM: u32 = 0x00_B9_C3_D6;
+pub const ACCENT: u32 = 0x00_6D_79_FF;
 const GREEN: u32 = 0x00_3E_CF_8E;
 
 /// A rounded dark pill with one line of text, centred horizontally at `cx`, top at `y`.
@@ -135,6 +135,17 @@ pub fn hint(b: &mut Buf, cx: i32, y: i32, s: i32, text: &str, dot: Option<u32>, 
         tx += dotw;
     }
     b.text(tx, y + (h - (px * 1.2) as i32) / 2, px, text, FG, alpha);
+}
+
+/// Draw the round trip time as a single run. Compact windows retain just the lamp.
+pub fn bar_ping(b: &mut Buf, bar: &crate::bar::Bar, us: u64, alpha: f32) {
+    let width = bar.ping_width();
+    if width == 0 || us == 0 { return; }
+    let (x, y) = bar.lamp_center();
+    let ms = (us.saturating_add(500) / 1000).max(1);
+    let text = if ms > 999 { "999+ мс".into() } else { format!("{ms} мс") };
+    let size = 15.0 * bar.s as f32;
+    b.text(x + 13*bar.s + (width-text_width(size, &text))/2, y - (size*0.6) as i32, size, &text, FG, alpha);
 }
 
 /// The label inside the bar's "Управление" button (right of the icon and count).

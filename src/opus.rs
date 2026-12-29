@@ -24,6 +24,7 @@ const OPUS_SET_COMPLEXITY: c_int = 4010;
 const OPUS_SET_INBAND_FEC: c_int = 4012;
 const OPUS_SET_PACKET_LOSS_PERC: c_int = 4014;
 const OPUS_SET_VBR: c_int = 4006;
+const OPUS_GET_LOOKAHEAD: c_int = 4027;
 const OPUS_SET_SIGNAL: c_int = 4024;
 const OPUS_SIGNAL_MUSIC: c_int = 3002;
 
@@ -58,6 +59,13 @@ impl Encoder {
         unsafe {
             opus_encoder_ctl(self.0, OPUS_SET_PACKET_LOSS_PERC, p as c_int);
         }
+    }
+
+    /// Input-to-output delay in samples/channel, as reported by this encoder.
+    pub fn lookahead(&self) -> u32 {
+        let mut samples: c_int = 0;
+        let status = unsafe { opus_encoder_ctl(self.0, OPUS_GET_LOOKAHEAD, &mut samples as *mut c_int) };
+        if status == 0 { samples.clamp(0, RATE as i32) as u32 } else { 0 }
     }
 
     /// Encodes exactly `FRAME` stereo frames (960 interleaved samples).

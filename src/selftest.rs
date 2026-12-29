@@ -143,3 +143,134 @@ pub fn capture_test(monitor: crate::capture::MonitorInfo, bitrate: u64, preset: 
     }
     Ok(())
 }
+
+/// Offline motion benchmark. No screen capture, speakers, network or visible
+/// windows. Measures the actual codec paths independently of a game's load.
+#[test]
+#[ignore = "requires NVENC and a D3D11VA GPU"]
+fn motion_120() -> Result<()> {
+    use crate::media_clock::{self, Anchor};
+    use crate::{gpulogic, gpuconv};
+    // Same timer resolution as the CLI host and viewer. Isolated test process.
+    unsafe { windows::Win32::Media::timeBeginPeriod(1); }
+    crate::bundle::ensure_ffmpeg()?;
+    ffmpeg_next::init()?;
+    crate::video::set_log_quiet();
+    let (w, h, bitrate) = match std::env::var("SS_BENCH_HEIGHT").as_deref() {
+        Ok("720") => (1280, 720, 8_000_000),
+        _ => (1920, 1080, 14_000_000),
+    };
+    let mut enc = Encoder::new(&EncoderConfig { width: w, height: h, fps: 120, bitrate, preset: std::env::var("SS_BENCH_PRESET").unwrap_or_else(|_| "p2".into()) })?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let host_only = std::env::var("SS_BENCH_HOST_ONLY").as_deref() == Ok("1");
+    let viewer = std::thread::spawn(move || -> Result<_> {
+        if host_only {
+            ready_tx.send(())?;
+            let mut count=0;
+            let mut previous=None;
+            let mut max_gap=Duration::ZERO;
+            for pkt in rx {
+                let (_, stamp)=media_clock::unpack(&pkt);
+                assert!(stamp.is_some());
+                count+=1;
+                if count>60 {
+                    let now=Instant::now();
+                    if let Some(last)=previous.replace(now) {max_gap=max_gap.max(now.duration_since(last));}
+                }
+            }
+            return Ok((count,Vec::new(),Instant::now(),max_gap));
+        }
+        let mut dec = Decoder::new(true, crate::encsel::Codec::Hevc)?;
+        dec.hw_passthrough = true;
+        let mut guard = gpulogic::GpuGuard::new(false, true);
+        let mut gpu = None;
+        let mut scaler = Scaler::new();
+        let mut px = Vec::new();
+        let mut count = 0;
+        let mut dec_ms = Vec::new();
+        let mut previous = None;
+        let mut max_gap = Duration::ZERO;
+        ready_tx.send(())?;
+        for pkt in rx {
+            let t = Instant::now();
+            let (data, stamp) = media_clock::unpack(&pkt);
+            let clock = Anchor { seq: count as u32, end: t };
+            assert_eq!(stamp.and_then(|s| s.presentation(clock)), Some(t), "mismatched encoder PTS");
+            dec.decode(data, true, |frame| {
+                gpuconv::step(&mut gpu, &mut guard, &mut scaler, frame, w, h, &mut px).unwrap();
+                count += 1;
+            })?;
+            if count > 60 {
+                let now = Instant::now();
+                if let Some(last) = previous.replace(now) {
+                    max_gap = max_gap.max(now.duration_since(last));
+                }
+                dec_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        assert!(dec.hw_active && guard.active());
+        Ok((count, dec_ms, Instant::now(), max_gap))
+    });
+    ready_rx.recv()?;
+    let row = w as usize * 4;
+    let mut src = vec![0u8; row * h as usize * 2];
+    for (i, p) in src.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % w as usize, i / w as usize);
+        p.copy_from_slice(&[(x / 2) as u8, (y / 2) as u8, (x ^ y) as u8, 255]);
+    }
+    let mut sent = 0;
+    let mut enc_ms = Vec::new();
+    let start = Instant::now();
+    let seconds = std::env::var("SS_BENCH_SECONDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(10).clamp(1, 600);
+    let frames = seconds * 120 + 60;
+    let mut due = start;
+    let step = Duration::from_secs_f64(1.0 / 120.0);
+    for i in 0..frames {
+        let t = Instant::now();
+        let (dst, stride) = enc.input()?;
+        for (y, d) in dst.chunks_exact_mut(stride).take(h as usize).enumerate() {
+            let sy = y + i * 7 % h as usize;
+            d[..row].copy_from_slice(&src[sy * row..][..row]);
+        }
+        let clock = Anchor { seq: i as u32, end: t };
+        let mut packets = vec![];
+        enc.encode_timed(i % 240 == 0, clock.stamp(t), |data, _, stamp| {
+            packets.push(media_clock::pack(data, stamp));
+        })?;
+        if i >= 60 {
+            enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        for pkt in packets {
+            sent += 1;
+            tx.send(pkt)?;
+        }
+        due = crate::host::frame_deadline(due, t, step);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    // An async encoder can retain one packet until the next submitted frame.
+    println!("Pending after last input: {}", frames - sent);
+    assert!(frames - sent <= 1);
+    if sent < frames {
+        enc.encode_timed(false, None, |pkt,_,stamp| {
+            tx.send(media_clock::pack(pkt,stamp)).unwrap();
+        })?;
+    }
+    drop(tx);
+    let (count, dec_ms, end, max_gap) = viewer.join().unwrap()?;
+    println!("Maximum output gap after warm-up: {max_gap:?}");
+    let path=if host_only {"NVENC only"}else{"NVENC and D3D11VA in parallel"};
+    println!("{h}p120: {count} frames, {:.2} fps, {path}", count as f64 / end.duration_since(start).as_secs_f64());
+    unsafe { windows::Win32::Media::timeEndPeriod(1); }
+    assert_eq!(count, frames);
+    if !host_only { assert_eq!(dec_ms.len(), frames - 60); }
+    for (stage, mut timings) in [("copy+NVENC", enc_ms), ("D3D11VA+conversion+readback", dec_ms)] {
+        if timings.is_empty(){continue;}
+        timings.sort_by(f64::total_cmp);
+        let n = timings.len();
+        println!("{stage}: mean {:.2} ms, p95 {:.2}, p99 {:.2}, >8.33ms {}/{n}",
+            timings.iter().sum::<f64>() / n as f64, timings[n * 95 / 100], timings[n * 99 / 100],
+            timings.iter().filter(|v| **v > 1000.0 / 120.0).count());
+    }
+    Ok(())
+}

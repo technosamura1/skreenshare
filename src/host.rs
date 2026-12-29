@@ -77,6 +77,8 @@ struct Shared {
     send_rate: AtomicU64,
     /// The viewer announced (PT_CAPS) that it plays Opus audio.
     peer_opus: AtomicBool,
+    peer_clock: AtomicBool,
+    audio_tail: Mutex<Option<crate::media_clock::Anchor>>,
     /// Recent Opus frames, for answering the viewer's audio NACKs (set once the Opus sender exists).
     audio_hist: Mutex<Option<crate::opusaudio::History>>,
     /// Encoded video frames the paced sender has not finished sending yet (in the channel or being sent).
@@ -111,7 +113,9 @@ fn audio_sender(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, sh: Arc<Shar
     let mut opus_tx: Option<crate::opusaudio::Tx> = None;
     let mut opus_failed = false;
     let mut beep = crate::avsync::BeepEdge::new(48_000);
+    *sh.audio_tail.lock().unwrap() = None;
     Box::new(move |samples, rate| {
+        let callback = Instant::now();
         if crate::avsync::enabled() {
             let frames = samples.len() / 2;
             let now = crate::avsync::now_us();
@@ -139,10 +143,19 @@ fn audio_sender(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, sh: Arc<Shar
                 }
             }
             if let Some(t) = opus_tx.as_mut() {
+                let first = seq.load(Ordering::Relaxed);
                 t.push(samples, &mut send);
+                let after = seq.load(Ordering::Relaxed);
+                if after != first {
+                    // The callback can contain a fraction of a packet or several packets.
+                    let end = callback - t.tail_delay();
+                    let mut a = sh.audio_tail.lock().unwrap();
+                    *a = Some(crate::media_clock::Anchor::observe(*a, after.wrapping_sub(1), end));
+                }
                 return;
             }
         }
+        *sh.audio_tail.lock().unwrap() = None;
         tx.push(samples, rate, &mut send);
     })
 }
@@ -341,7 +354,7 @@ struct Preview {
     scaler: BgraScaler,
     small: Vec<u8>,
     rgb: Vec<u8>,
-    tx: mpsc::SyncSender<(u32, u32, Vec<u8>)>,
+    tx: ui::PreviewTx,
     /// A frame was encoded since the last picture (a static screen is not re-sent).
     stale: bool,
     /// The encoder holds a real frame (not the blank buffer of a just-created encoder).
@@ -353,14 +366,7 @@ struct Preview {
 
 impl Preview {
     fn new() -> (Preview, std::thread::JoinHandle<()>) {
-        let (tx, rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(1);
-        let th = std::thread::spawn(move || {
-            for (w, h, rgb) in rx {
-                if let Ok(packed) = zstd::bulk::compress(&rgb, 1) {
-                    ui::preview_line(&preview::encode_line(w, h, &packed));
-                }
-            }
-        });
+        let (tx, th) = ui::preview_worker();
         let p = Preview {
             gate: preview::Gate::new(),
             scaler: BgraScaler::for_preview(),
@@ -453,6 +459,30 @@ pub fn run(o: HostOpts) -> Result<()> {
     stream(sock, peer, token, monitor, &o)
 }
 
+/// Preserve cadence through short overruns. Allow at most one frame
+/// of debt, never a burst after an idle desktop or a long stall.
+pub(crate) fn frame_deadline(previous: Instant, started: Instant, period: Duration) -> Instant {
+    if started.saturating_duration_since(previous) > 2 * period {
+        started + period
+    } else {
+        (previous + period).max(started)
+    }
+}
+
+#[test]
+fn cadence_absorbs_jitter_but_does_not_bank_idle_time() {
+    let t = Instant::now();
+    let step = Duration::from_secs_f64(1.0 / 120.0);
+    let mut due = t;
+    for i in 0..1200 {
+        let start = due + Duration::from_micros(i % 2500);
+        due = frame_deadline(due, start, step);
+    }
+    assert_eq!(due, t + 1200 * step);
+    let restart = due + Duration::from_secs(2);
+    assert_eq!(frame_deadline(due, restart, step), restart + step);
+}
+
 fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: MonitorInfo, o: &HostOpts) -> Result<()> {
     let _awake = crate::keepawake::SessionAwake::acquire()?;
     let sh = Arc::new(Shared {
@@ -465,6 +495,8 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
         loss_bp: AtomicU32::new(0),
         send_rate: AtomicU64::new(pacer_rate(if o.auto_bitrate { crate::ratectl::auto_start(o.bitrate_mbps as f64) } else { o.bitrate_mbps as f64 }, o.max_send_mbps)),
         peer_opus: AtomicBool::new(false),
+        peer_clock: AtomicBool::new(false),
+        audio_tail: Mutex::new(None),
         audio_hist: Mutex::new(None),
         backlog: AtomicUsize::new(0),
         skipped_busy: AtomicU64::new(0),
@@ -544,6 +576,7 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
                     net::PT_CAPS => {
                         let flags = body.first().copied().unwrap_or(0);
                         sh.peer_opus.store(flags & net::CAP_OPUS != 0, Ordering::Relaxed);
+                        sh.peer_clock.store(flags & net::CAP_MEDIA_CLOCK != 0, Ordering::Relaxed);
                         if flags & net::CAP_ENC != 0 {
                             net::note_peer_enc(token);
                         }
@@ -697,17 +730,22 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut enc_short = String::new();
     let mut enc: Option<Encoder> = None;
-    // The picture is shrunk before the encoder when the stream is smaller than the screen (quality.rs): the screen
-    // is composed here at its own size first.
-    let mut full: Vec<u8> = Vec::new();
-    let mut limit = crate::quality::effective(o.max_height, crate::quality::AUTO, 0);
+    let mut cursor_scratch = Vec::new();
+    let mut motion = crate::quality::MotionAuto::default();
+    let mut limit = motion.limit(o.max_height, crate::quality::AUTO, 0, o.fps);
     let mut dirty = true;
     let mut force_key = true;
     let mut next_due = Instant::now();
+    let mut captured = next_due;
+    // A single repeated input releases the last frame on a static desktop.
+    // Never feed a second repeat until a new real frame or a key request arrives.
+    let mut tail_due = false;
     let mut gate = KeyGate::new(Instant::now());
     let mut fid = 0u32;
     let mut stat_t = Instant::now();
     let mut stat_frames = 0u32;
+    let mut stat_inputs = 0u32;
+    let mut stat_overruns = 0u32;
     // Measure the expensive host-side stages separately, to diagnose 60/144 FPS limits.
     let mut stat_prep = Duration::ZERO;
     let mut stat_encode = Duration::ZERO;
@@ -729,6 +767,7 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
     };
     sh.send_rate.store(pacer_rate(rc.cur, o.max_send_mbps), Ordering::Relaxed);
     let mut stat_n = 0u32;
+    let mut weak = false;
     let rate_mode = |rc: &RateControl| if rc.ramp.is_some() { "ramp" } else if o.auto_bitrate { "auto" } else { "fixed" };
     if o.auto_bitrate {
         ui::rate(rc.cur, rate_mode(&rc));
@@ -812,7 +851,12 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
             }
         }
         let now = Instant::now();
-        let timeout = if dirty { next_due.saturating_duration_since(now).as_millis() as u32 } else { 250 };
+        // Give a 60 Hz source a chance to produce a real frame before feeding the
+        // idle tail, including a small allowance for display/capture jitter.
+        let tail_deadline = next_due + period + Duration::from_millis(2);
+        let timeout = if dirty { next_due.saturating_duration_since(now).as_millis() as u32 }
+            else if tail_due { tail_deadline.saturating_duration_since(now).as_millis() as u32 }
+            else { 250 };
         let ev = match &mut cap {
             Cap::Screen(c) => c.next(timeout)?,
             Cap::Window(w) | Cap::Monitor(w) => match w.next(timeout) {
@@ -827,15 +871,14 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
         match ev {
             Event::Updated => {
                 dirty = true;
+                captured = Instant::now();
                 stat_updates += 1;
             }
             Event::Reset => {
                 dirty = true;
                 if let Cap::Screen(c) = &cap {
                     canvas = (c.width, c.height);
-                    if enc.as_ref().is_some_and(|e| e.width != c.width || e.height != c.height) {
-                        enc = None;
-                    }
+                    force_key = true;
                 }
             }
             Event::Closed => {
@@ -847,6 +890,11 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
                 };
                 let next_cap = fall_back_to_screen(&why, &monitor)?;
                 sync_annotation_capture(&next_cap, &annot_capture_safe, &annot_paused, &annot_exclusion)?;
+                if enc.as_ref().is_some_and(|e| e.pipelined) {
+                    enc = None;
+                    enc_cap = None;
+                    tail_due = false;
+                }
                 cap = next_cap;
                 audio_window = None; // back to the system sound without Discord
                 audio_dirty = true;
@@ -854,9 +902,8 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
                     Cap::Screen(c) => (c.width, c.height),
                     Cap::Window(_) | Cap::Monitor(_) => canvas,
                 };
-                if enc.as_ref().is_some_and(|e| (e.width, e.height) != canvas) {
-                    enc = None;
-                }
+                motion = crate::quality::MotionAuto::default();
+                captured = Instant::now();
                 dirty = true;
                 force_key = true;
                 pv.reset(); // the next frame is the full screen
@@ -880,6 +927,12 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
                         continue;
                     }
                     // The old capture is released only now, after the new one works.
+                    // Do not emit an old, queued image after switching the source.
+                    if enc.as_ref().is_some_and(|e| e.pipelined) {
+                        enc = None;
+                        enc_cap = None;
+                        tail_due = false;
+                    }
                     cap = n.cap;
                     window_title = n.title;
                     audio_window = req_window.filter(|_| matches!(cap, Cap::Window(_)));
@@ -894,9 +947,8 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
                         // A window is letterboxed into the canvas of the monitor, so the size stays.
                         Cap::Window(_) => (monitor.width & !1, monitor.height & !1),
                     };
-                    if enc.as_ref().is_some_and(|e| (e.width, e.height) != canvas) {
-                        enc = None;
-                    }
+                    motion = crate::quality::MotionAuto::default();
+                    captured = Instant::now();
                     ui::source_status(&n.status, false);
                     ui::source_label(&n.label);
                     dirty = true;
@@ -911,7 +963,7 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
         // The stream goes on; the viewer follows the new size from the keyframe.
         {
             let q = sh.viewer_quality.load(Ordering::Relaxed);
-            let now_limit = crate::quality::effective(o.max_height, (q >> 16) as u16, q as u16);
+            let now_limit = motion.limit(o.max_height, (q >> 16) as u16, q as u16, o.fps);
             if now_limit != limit {
                 limit = now_limit;
                 let (tw, th) = crate::quality::fit(canvas.0, canvas.1, limit);
@@ -919,7 +971,24 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
                 dirty = true;
             }
         }
-        let target = crate::quality::fit(canvas.0, canvas.1, limit);
+        // Weak link (see ratectl::weak_link): a smaller picture, at most 30 frames a second, an even trickle.
+        if crate::ratectl::weak_link(weak, rc.cur) != weak {
+            weak = !weak;
+            // The encoder's VBV and bitrate per frame must match the actual
+            // cadence, even when the picture was already 720p.
+            if o.fps > 30 {
+                enc = None;
+                enc_cap = None;
+                pv.reset();
+            }
+            net::conn_log(if weak {
+                "слабый канал: поток срезан до минимума, а пакеты всё равно теряются — перехожу на 720p, до 30 кадров/с и ровную отправку"
+            } else {
+                "канал восстановился: возвращаю обычное разрешение и частоту кадров"
+            });
+            dirty = true;
+        }
+        let target = crate::quality::fit(canvas.0, canvas.1, if weak { limit.min(720) } else { limit });
         if enc.as_ref().is_some_and(|e| (e.width, e.height) != target) {
             enc = None;
             enc_cap = None;
@@ -945,8 +1014,21 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
             force_key = true;
             dirty = true;
         }
+        // Every pass, after whatever the reports did to the rate above: the pacer follows the mode.
+        sh.send_rate.store(
+            if weak { crate::retx::pacer_rate_weak(rc.cur, o.max_send_mbps) } else { pacer_rate(rc.cur, o.max_send_mbps) },
+            Ordering::Relaxed,
+        );
         let now = Instant::now();
-        if !dirty || now < next_due {
+        let flush_tail = tail_due && !dirty && enc.as_ref().is_some_and(|e| e.pipelined);
+        let deadline = if flush_tail { tail_deadline } else { next_due };
+        if (!dirty && !flush_tail) || now < deadline {
+            // Do not loop through capture, network and UI polling at full
+            // speed when the remaining timeout rounds down to zero.
+            if (dirty || flush_tail) && deadline.duration_since(now) < Duration::from_millis(1) {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                continue;
+            }
             // Idle moment: the right time for a preview of the last sent frame (never delays an encode).
             pv.maybe(enc.as_ref(), enc.as_ref().map_or(canvas, |e| (e.width, e.height)), sh.now_ms(), 0);
             continue;
@@ -964,7 +1046,7 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
                 &EncoderConfig {
                     width: target.0,
                     height: target.1,
-                    fps: o.fps,
+                    fps: if weak { o.fps.min(30) } else { o.fps },
                     bitrate: (rc.cur * 1e6) as u64,
                     preset: o.preset.clone(),
                 },
@@ -991,57 +1073,58 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
         }
         let e = enc.as_mut().unwrap();
         let t0 = Instant::now();
-        let enc_size = (e.width as usize, e.height as usize);
-        let scaled = enc_size != (canvas.0 as usize, canvas.1 as usize);
-        let (enc_buf, enc_stride) = e.input()?;
-        let full_stride = canvas.0 as usize * 4;
-        // The whole screen is composed at its own size and then shrunk. A window is fitted straight into the
-        // encoder's picture instead: it used to be stretched to the monitor's size first (slow, one thread) and
-        // shrunk back afterwards, which left a 1080p window on a 4K monitor at about ten frames a second.
-        let via_full = scaled && matches!(cap, Cap::Screen(_));
-        if via_full {
-            full.resize(full_stride * canvas.1 as usize, 0);
-        }
-        let (buf, stride, pic) =
-            if via_full { (&mut full[..], full_stride, canvas) } else { (&mut *enc_buf, enc_stride, (enc_size.0 as u32, enc_size.1 as u32)) };
-        match &mut cap {
-            Cap::Screen(c) => {
-                c.compose(buf, stride);
-                let size = (c.width, c.height);
-                input.set_region(crate::inputhost::Region::Screen { canvas: size, rect: (monitor.left, monitor.top, size.0 as i32, size.1 as i32) });
+        if !flush_tail {
+            let enc_size = (e.width as usize, e.height as usize);
+            let scaled = enc_size != (canvas.0 as usize, canvas.1 as usize);
+            let (enc_buf, enc_stride) = e.input()?;
+            let (buf, stride, pic) = (enc_buf, enc_stride, (enc_size.0 as u32, enc_size.1 as u32));
+            match &mut cap {
+                Cap::Screen(c) => {
+                    if scaled {
+                        c.compose_scaled(buf, stride, enc_size, &mut cursor_scratch, cores.min(8));
+                    } else {
+                        c.compose(buf, stride);
+                    }
+                    let size = (c.width, c.height);
+                    input.set_region(crate::inputhost::Region::Screen { canvas: size, rect: (monitor.left, monitor.top, size.0 as i32, size.1 as i32) });
+                }
+                Cap::Window(w) | Cap::Monitor(w) => {
+                    let (src, size) = (w.pixels(), (w.width, w.height));
+                    input.set_region(if w.hwnd() == 0 {
+                        crate::inputhost::Region::Screen { canvas, rect: (monitor.left, monitor.top, monitor.width as i32, monitor.height as i32) }
+                    } else {
+                        crate::inputhost::Region::Window { canvas, content: size, hwnd: w.hwnd() }
+                    });
+                    crate::source::draw_letterboxed(src, size, buf, stride, pic, &mut scratch, |s, sw, sh, d, dw, dh| {
+                        // Threaded: smooth average when shrinking, bilinear when a small window is enlarged.
+                        crate::scale::shrink_bgra(s, sw as usize, sh as usize, sw as usize * 4, d, dw as usize, dh as usize, dw as usize * 4, cores.min(8));
+                        Ok(())
+                    })
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                }
             }
-            Cap::Window(w) | Cap::Monitor(w) => {
-                let (src, size) = (w.pixels(), (w.width, w.height));
-                input.set_region(if w.hwnd() == 0 {
-                    crate::inputhost::Region::Screen { canvas, rect: (monitor.left, monitor.top, monitor.width as i32, monitor.height as i32) }
-                } else {
-                    crate::inputhost::Region::Window { canvas, content: size, hwnd: w.hwnd() }
-                });
-                crate::source::draw_letterboxed(src, size, buf, stride, pic, &mut scratch, |s, sw, sh, d, dw, dh| {
-                    // Threaded: smooth average when shrinking, bilinear when a small window is enlarged.
-                    crate::scale::shrink_bgra(s, sw as usize, sh as usize, sw as usize * 4, d, dw as usize, dh as usize, dw as usize * 4, cores.min(8));
-                    Ok(())
-                })
-                .map_err(|e| anyhow::anyhow!(e))?;
+            if crate::avsync::enabled()
+                && flash.rising(crate::avsync::luma(buf, stride, pic.0 as usize, pic.1 as usize))
+            {
+                crate::avsync::log("host_video", crate::avsync::now_us());
             }
-        }
-        if crate::avsync::enabled()
-            && flash.rising(crate::avsync::luma(buf, stride, pic.0 as usize, pic.1 as usize))
-        {
-            crate::avsync::log("host_video", crate::avsync::now_us());
-        }
-        if via_full {
-            crate::scale::shrink_bgra(&full, canvas.0 as usize, canvas.1 as usize, full_stride, enc_buf, enc_size.0, enc_size.1, enc_stride, cores.min(8));
         }
         let prep_time = t0.elapsed();
         stat_prep += prep_time;
         stat_prep_peak = stat_prep_peak.max(prep_time);
         let encode_started = Instant::now();
         let key_now = force_key;
-        e.encode(key_now, |data, key| {
+        let mut queued = 0;
+        let stamp = if sh.peer_clock.load(Ordering::Relaxed) && captured.elapsed() < Duration::from_millis(100) {
+            sh.audio_tail.lock().unwrap().and_then(|a| a.stamp(captured))
+        } else {
+            None
+        };
+        e.encode_timed(key_now, stamp, |data, key, stamp| {
             sh.backlog.fetch_add(1, Ordering::Relaxed);
-            if tx.try_send((data.to_vec(), key, fid)).is_ok() {
+            if tx.try_send((crate::media_clock::pack(data, stamp), key, fid)).is_ok() {
                 fid = fid.wrapping_add(1);
+                queued += 1;
             } else {
                 // Still full (it is deeper than MAX_BACKLOG, so this is rare): drop the frame, restart the chain.
                 sh.backlog.fetch_sub(1, Ordering::Relaxed);
@@ -1054,15 +1137,27 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
         if key_now {
             gate.note_key(Instant::now());
         }
+        tail_due = e.pipelined && !flush_tail;
         force_key = false;
         dirty = false;
         pv.note_frame();
         pv.maybe(enc.as_ref(), enc.as_ref().map_or(canvas, |e| (e.width, e.height)), sh.now_ms(), 400); // busy stream: no idle moments, so make one here
-        next_due = if now.duration_since(next_due) > period { now + period } else { next_due + period };
-        stat_frames += 1;
+        // A flush is housekeeping, not a new capture. Do not block a 60 Hz source at 120 Hz.
+        next_due = if flush_tail { now } else { frame_deadline(next_due, now, period) };
+        // An idle drain is not another update from the desktop.
+        if !flush_tail { stat_frames += queued; }
+        stat_inputs += 1;
+        stat_overruns += u32::from(prep_time + encode_time > period);
 
         if stat_t.elapsed() >= Duration::from_secs(5) {
             let secs = stat_t.elapsed().as_secs_f64();
+            let viewer = (sh.viewer_quality.load(Ordering::Relaxed) >> 16) as u16;
+            let cost = (stat_prep + stat_encode).as_secs_f64() * o.fps as f64 / stat_inputs.max(1) as f64;
+            let active = !weak && stat_inputs >= 60 && o.fps >= 120 && o.max_height == 0 && viewer == 0
+                && enc.as_ref().is_some_and(|e| e.fps >= 120) && canvas.1 > 720;
+            let overruns = stat_overruns as f64 / stat_inputs.max(1) as f64;
+            motion.observe(cost, overruns, active && stat_updates >= 60);
+            stat_overruns = 0;
             let bytes = sh.sent_bytes.load(Ordering::Relaxed);
             let resent = sh.resent.load(Ordering::Relaxed);
             let glitches = crate::audio::CAPTURE_GLITCHES.load(Ordering::Relaxed);
@@ -1076,26 +1171,32 @@ fn stream(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, mut monitor: Monit
                 rc.cur,
                 loss * 100.0,
                 resent - stat_resent0,
-                if stat_frames > 0 { stat_prep.as_secs_f64() * 1000.0 / stat_frames as f64 } else { 0.0 },
+                if stat_inputs > 0 { stat_prep.as_secs_f64() * 1000.0 / stat_inputs as f64 } else { 0.0 },
                 stat_prep_peak.as_secs_f64() * 1000.0,
-                if stat_frames > 0 { stat_encode.as_secs_f64() * 1000.0 / stat_frames as f64 } else { 0.0 },
+                if stat_inputs > 0 { stat_encode.as_secs_f64() * 1000.0 / stat_inputs as f64 } else { 0.0 },
                 stat_encode_peak.as_secs_f64() * 1000.0,
                 if sh.peer_opus.load(Ordering::Relaxed) { "Opus" } else { "обычный" },
                 if glitches > 0 { format!(" · пропуски в захвате звука: {glitches}") } else { String::new() },
             );
             ui::stat(&line);
+            if ui::ipc() {
+                if let Some(e) = enc.as_ref() {
+                    println!("@STREAMINFO {}p · {:.0} FPS",e.out_h,stat_frames as f64 / secs);
+                }
+            }
             // Into the log too: every half a minute, and every time while packets are being lost. Without it a
             // stream that went wrong on someone else's computer could not be told apart afterwards.
             stat_n += 1;
-            if stat_n % 6 == 1 || loss > 0.02 {
-                let size = enc.as_ref().map_or(canvas, |e| (e.width, e.height));
-                net::conn_log(&format!("трансляция {}x{}: {line} · потолок {:.0} Мбит/с", size.0, size.1, rc.max()));
+            if stat_n % 6 == 1 || loss > 0.02 || overruns >= 0.25 {
+                let size = enc.as_ref().map_or(canvas, |e| (e.out_w, e.out_h));
+                net::conn_log(&format!("трансляция {}x{}: {line} · потолок {:.0} Мбит/с · вне бюджета {:.0}%", size.0, size.1, rc.max(), overruns*100.));
             }
             stat_resent0 = resent;
             stat_updates = 0;
             stat_skipped0 = skipped;
             stat_t = Instant::now();
             stat_frames = 0;
+            stat_inputs = 0;
             stat_prep = Duration::ZERO;
             stat_encode = Duration::ZERO;
             stat_prep_peak = Duration::ZERO;

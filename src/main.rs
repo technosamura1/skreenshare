@@ -12,6 +12,7 @@ mod audiosel;
 mod bar;
 mod cues;
 mod avsync;
+mod media_clock;
 mod bundle;
 mod driverinst;
 mod capture;
@@ -76,7 +77,7 @@ screenshare — показ экрана напрямую, без серверо�
                      [--control] [--no-control-pad] [--no-control-kbm]
                      [--max-height 720|1080|1440|65535]
                      --max-height — потолок разрешения трансляции (65535 — как на экране); без него «Авто»: по окну зрителя,
-                     не больше 1440p. Зритель может выбрать меньше прямо во время просмотра.
+                     до 1440p. При 120 к/с и выше «Авто» на обоих ПК даёт до 1080p и снижает до 720p при перегрузке.
                      --bitrate по умолчанию 30 (окно программы даёт «Авто», 30 «Стандарт» и 60 «Высокое качество»), --max-send 100.
                      --auto-bitrate — «Авто»: старт с 20 Мбит/с и подъём до --bitrate (по умолчанию 60), пока нет потерь.
                      Звук окна: при показе окна берётся звук только его процесса; --audio-all — всегда весь звук,
@@ -87,7 +88,7 @@ screenshare — показ экрана напрямую, без серверо�
                      Во время показа окно программы может сменить источник: строка «SOURCE monitor N» / «SOURCE window HWND» в stdin.
   screenshare client [--no-audio] [--no-control] [--cpu-decode] [--cpu-convert] [--windowed] [--exchange-dir ПАПКА]
                      [--game] [--frames N --screenshot ФАЙЛ.bmp]
-  --game — режим «Игра»: картинка сразу, маленький запас звука (F3 переключает во время просмотра)
+  --game — режим «Игра»: короткая синхронизация, без ожидания при управлении (F3 переключает во время просмотра)
                      --cpu-convert (или переменная SS_CPU_CONVERT=1) — цвет и масштаб на процессоре, не на видеокарте
   screenshare gputest        проверка видеокарты для цвета и масштаба у зрителя (без сети)
   screenshare monitors
@@ -161,15 +162,23 @@ fn host_opts(a: &mut Args) -> Result<host::HostOpts> {
     // Авто: --auto-bitrate; --bitrate is then the ceiling of the ramp (60 unless given).
     let auto_bitrate = a.flag("--auto-bitrate");
     let bitrate_mbps = a.num("--bitrate", if auto_bitrate { 60 } else { 30 })?;
+    let max_send_mbps = a.num("--max-send", 100)?;
+    if bitrate_mbps == 0 || max_send_mbps == 0 {
+        anyhow::bail!("--bitrate и --max-send должны быть больше нуля");
+    }
+    let fps = a.num("--fps", 60)?;
+    if !(1..=1000).contains(&fps) {
+        anyhow::bail!("--fps: укажите число от 1 до 1000");
+    }
     Ok(host::HostOpts {
         window: a.value("--window")?.map(|v| v.parse::<isize>()).transpose().context("--window")?,
         monitor: a.value("--monitor")?.map(|v| v.parse::<usize>()).transpose().context("--monitor")?,
         auto_bitrate,
         bitrate_mbps,
-        fps: a.num("--fps", 60)?,
+        fps,
         max_height: quality::sanitize(a.num::<u32>("--max-height", 0)?),
-        preset: a.value("--preset")?.unwrap_or_else(|| "p4".into()),
-        max_send_mbps: a.num("--max-send", 100)?,
+        preset: a.value("--preset")?.unwrap_or_else(|| if fps >= 120 { "p2" } else { "p4" }.into()),
+        max_send_mbps,
         audio: !a.flag("--no-audio"),
         audio_prefs: audiosel::AudioPrefs { window_only: !a.flag("--audio-all"), exclude_voice: !a.flag("--keep-voice") },
         exchange: exchange(a)?,
@@ -179,6 +188,18 @@ fn host_opts(a: &mut Args) -> Result<host::HostOpts> {
             inputlogic::Perms { allowed: on, pad: !no_pad, kbm: !no_kbm }
         },
     })
+}
+
+#[test]
+fn high_refresh_options_and_invalid_clock_rates() {
+    let opts = |args: &[&str]| host_opts(&mut Args(args.iter().map(|s| s.to_string()).collect()));
+    let fast = opts(&["--fps", "120"]).unwrap();
+    assert_eq!((fast.fps, fast.preset.as_str()), (120, "p2"));
+    assert_eq!(opts(&["--fps", "120", "--preset", "p4"]).unwrap().preset, "p4");
+    assert_eq!(opts(&[]).unwrap().fps, 60);
+    for name in ["--fps", "--max-send", "--bitrate"] {
+        assert!(opts(&[name, "0"]).is_err());
+    }
 }
 
 fn client_opts(a: &mut Args) -> Result<client::ClientOpts> {

@@ -352,6 +352,15 @@ impl Capturer {
         }
     }
 
+    /// Scale straight from the cached desktop. Only save/restore the pixels under
+    /// the cursor, not an entire extra 32 MiB copy of every 4K picture.
+    pub fn compose_scaled(&mut self, dst: &mut [u8], stride: usize, size: (usize, usize), scratch: &mut Vec<u8>, threads: usize) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        with_cursor(&mut self.desktop, w, h, &self.cursor, scratch, |src| {
+            crate::scale::shrink_bgra(src, w, h, w * 4, dst, size.0, size.1, stride, threads);
+        });
+    }
+
     /// Writes the current desktop plus cursor into `dst` (BGRA rows of `stride` bytes).
     pub fn compose(&self, dst: &mut [u8], stride: usize) {
         let row = (self.width * 4) as usize;
@@ -362,6 +371,45 @@ impl Capturer {
             draw_cursor(dst, stride, self.width as i32, self.height as i32, &self.cursor);
         }
     }
+}
+
+fn with_cursor(desktop: &mut [u8], w: usize, h: usize, c: &Cursor, saved: &mut Vec<u8>, use_pixels: impl FnOnce(&[u8])) {
+    if !c.visible || c.shape.is_empty() {
+        return use_pixels(desktop);
+    }
+    let x = c.pos.x.max(0) as usize;
+    let y = c.pos.y.max(0) as usize;
+    let right = (c.pos.x as i64 + c.info.Width as i64).clamp(0, w as i64) as usize;
+    let bottom = (c.pos.y as i64 + c.info.Height as i64).clamp(0, h as i64) as usize;
+    if x >= right || y >= bottom {
+        return use_pixels(desktop);
+    }
+    let row = |i: usize| (i * w + x) * 4..(i * w + right) * 4;
+    saved.clear();
+    for i in y..bottom {
+        saved.extend_from_slice(&desktop[row(i)]);
+    }
+    draw_cursor(desktop, w * 4, w as i32, h as i32, c);
+    use_pixels(desktop);
+    for (i, original) in (y..bottom).zip(saved.chunks_exact((right - x) * 4)) {
+        desktop[row(i)].copy_from_slice(original);
+    }
+}
+
+#[test]
+fn scaled_cursor_is_clipped_and_leaves_no_trails() {
+    let mut desktop = [7; 4 * 3 * 4];
+    let mut c = Cursor {
+        visible: true, pos: POINT { x: -1, y: 2 }, shape: vec![255; 16],
+        info: DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Width: 2, Height: 2, Pitch: 8, Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as _, ..Default::default()
+        },
+    };
+    let mut saved = Vec::new();
+    with_cursor(&mut desktop, 4, 3, &c, &mut saved, |src| assert_eq!(&src[32..36], &[255, 255, 255, 7]));
+    assert_eq!(desktop, [7; 48]);
+    c.pos.x = 9;
+    with_cursor(&mut desktop, 4, 3, &c, &mut saved, |src| assert_eq!(src, &[7; 48]));
 }
 
 fn draw_cursor(dst: &mut [u8], stride: usize, w: i32, h: i32, c: &Cursor) {

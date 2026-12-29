@@ -94,6 +94,18 @@ const RAMP_FACTOR: f64 = 1.25;
 /// Raw loss that is still "near zero" for the ramp.
 const RAMP_LOSS: f64 = 0.005;
 
+/// Weak-link mode: the bitrate has been cut to the floor and packets are still being lost (a rate limiter on the
+/// way, a congested uplink). The host then sends a smaller picture, at most 30 frames a second, as an even trickle:
+/// 2 Mbit/s spent on 720p30 stays watchable, the same 2 Mbit/s on 1080p60 with keyframe bursts freezes.
+/// Entered at the floor, left only once the rate has clearly recovered, so it does not flap.
+pub fn weak_link(was: bool, cur_mbps: f64) -> bool {
+    if was {
+        cur_mbps < 5.0
+    } else {
+        cur_mbps <= 2.5
+    }
+}
+
 pub struct RateControl {
     max: f64,
     pub cur: f64,
@@ -279,6 +291,18 @@ mod tests {
 
     fn d(received: u64, missed: u64, residual: u64, gave_up: u64) -> ReportDelta {
         ReportDelta { received, missed, residual, gave_up, rtt_us: 0 }
+    }
+
+    #[test]
+    fn weak_link_mode_has_hysteresis() {
+        assert!(!weak_link(false, 14.0));
+        assert!(!weak_link(false, 2.6));
+        assert!(weak_link(false, 2.5));
+        assert!(weak_link(false, 2.0));
+        // once in, it stays until the rate has clearly recovered
+        assert!(weak_link(true, 3.0));
+        assert!(weak_link(true, 4.9));
+        assert!(!weak_link(true, 5.0));
     }
 
     #[test]

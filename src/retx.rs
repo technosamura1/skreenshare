@@ -264,9 +264,23 @@ pub fn pacer_rate(bitrate_mbps: f64, max_send_mbps: u32) -> u64 {
     ((bitrate_mbps * 1.6).max(10.0).min(max_send_mbps as f64) * 125_000.0) as u64
 }
 
+/// Pacer speed on a weak link (see `ratectl::weak_link`): close to the bitrate itself, so that a keyframe or a
+/// batch of retransmissions goes out as an even trickle and not as a burst that a rate limiter on the way cuts off.
+pub fn pacer_rate_weak(bitrate_mbps: f64, max_send_mbps: u32) -> u64 {
+    ((bitrate_mbps * 1.5).max(2.5).min(max_send_mbps as f64) * 125_000.0) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_link_pacer_stays_near_the_bitrate() {
+        assert_eq!(pacer_rate_weak(2.0, 100), (3.0 * 125_000.0) as u64);
+        assert_eq!(pacer_rate_weak(1.0, 100), (2.5 * 125_000.0) as u64);
+        assert!(pacer_rate_weak(2.0, 100) < pacer_rate(2.0, 100) / 3);
+        assert_eq!(pacer_rate_weak(4.0, 5), 5 * 125_000);
+    }
 
     #[test]
     fn pacer_gives_both_gui_presets_their_headroom_under_the_default_cap() {

@@ -28,7 +28,7 @@ pub struct Profile {
 
 /// «Кино»: the picture waits for the sound (lip sync), so a deep cushion costs nothing but delay.
 pub const MOVIE: Profile = Profile { min: MIN_TARGET, start: START_TARGET, max: MAX_TARGET };
-/// «Игра»: the picture is shown at once; the sound keeps just enough to ride out network jitter.
+/// «Игра»: short A/V hold, just enough sound to ride out network jitter.
 pub const GAME: Profile = Profile { min: 0.020, start: 0.025, max: 0.080 };
 
 const TARGET_UP: f64 = 0.020;
@@ -223,6 +223,10 @@ impl Playout {
         if self.level_sec() > self.target + TRIM_OVER {
             self.trim = true;
         }
+    }
+
+    pub fn playing(&self) -> bool {
+        self.state == State::Playing
     }
 
     pub fn level_sec(&self) -> f64 {

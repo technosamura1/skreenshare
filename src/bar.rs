@@ -118,10 +118,19 @@ impl Bar {
     pub fn full_rect(&self) -> (i32, i32, i32, i32) {
         (self.x + self.w - (PAD + BTN + 6 + BTN) * self.s, self.btn_y(), BTN * self.s, BTN * self.s)
     }
+    /// The latency label uses space from the volume slider only where there is room.
+    pub fn ping_width(&self) -> i32 {
+        let fixed = 2 * PAD + 3 * BTN + 6 + 2 * GAP + MIN_TRACK + TEXT_W + 4 * SEP + LAMP_W;
+        let control = if self.ctl_w > 0 { self.ctl_w + SEP } else { 0 };
+        let stickers = if self.react { REACT_W + SEP } else { 0 };
+        let before_group = if self.ctl_w > 0 || self.react { SEP } else { 0 };
+        let need = fixed + control + stickers + before_group + 66;
+        if self.w >= need * self.s { 66 * self.s } else { 0 }
+    }
     /// Centre of the lamp.
     pub fn lamp_center(&self) -> (i32, i32) {
         let (fx, _, _, _) = self.full_rect();
-        (fx - (SEP + LAMP_W / 2 + SEP) * self.s, self.y + self.h / 2)
+        (fx - (SEP + LAMP_W / 2 + SEP) * self.s - self.ping_width(), self.y + self.h / 2)
     }
     fn lamp_left(&self) -> i32 {
         self.lamp_center().0 - LAMP_W / 2 * self.s - SEP * self.s
@@ -273,12 +282,12 @@ impl Ctl {
     }
 }
 
-const BG: u32 = 0x00_2B_2D_31;
+const BG: u32 = 0x00_15_1D_2E;
 const FG: u32 = 0x00_F2_F3_F5;
-const DIM: u32 = 0x00_80_84_8E;
-const ACCENT: u32 = 0x00_4A_5E_E0;
-const RED: u32 = 0x00_CF_35_37;
-const GREEN: u32 = 0x00_23_A5_5A;
+const DIM: u32 = 0x00_9A_A9_C4;
+const ACCENT: u32 = 0x00_6D_79_FF;
+const RED: u32 = 0x00_E3_40_4C;
+const GREEN: u32 = 0x00_39_C7_78;
 const YELLOW: u32 = 0x00_F0_B2_32;
 
 struct Cv<'a> {
@@ -433,9 +442,9 @@ pub fn draw(buf: &mut [u32], w: i32, h: i32, b: &Bar, st: &State) {
     }
     let mut c = Cv { buf, w, h, k: st.opacity.clamp(0.0, 1.0) };
     let s = b.s;
-    // a flat grey pill: 92 % opaque, a 1 px border, fully rounded ends
-    c.round(b.x, b.y, b.w, b.h, b.h / 2, BG, 0.92);
-    c.outline(b.x, b.y, b.w, b.h, b.h / 2, s.max(1), 0x00_3F_41_47, 1.0);
+    // Floating dock with a thin edge on bright frames.
+    c.round(b.x, b.y, b.w, b.h, 18*s, BG, 0.96);
+    c.outline(b.x, b.y, b.w, b.h, 18*s, s.max(1), 0x00_45_50_6A, 1.0);
 
     let hov = |c: &mut Cv, r: (i32, i32, i32, i32), on: bool| {
         if on {
@@ -443,6 +452,14 @@ pub fn draw(buf: &mut [u32], w: i32, h: i32, b: &Bar, st: &State) {
         }
     };
 
+    // Control groups keep their hit rectangles during the fade.
+    for r in [b.mute_rect(), b.full_rect()] {
+        c.round(r.0,r.1,r.2,r.3,10*s,FG,0.065);
+    }
+    if b.react {
+        let r = b.react_rect(0);
+        c.round(r.0-3*s,r.1, (REACT_W+6)*s, r.3, 10*s, FG, 0.06);
+    }
     // mute + speaker
     let mr = b.mute_rect();
     hov(&mut c, mr, st.hover == Hit::Mute && st.has_audio);
@@ -602,7 +619,7 @@ pub fn draw(buf: &mut [u32], w: i32, h: i32, b: &Bar, st: &State) {
     c.ring(lx, ly, (7.0 + 7.0 * ph) * s as f32, 2.0 * s as f32, lamp, strength * (1.0 - ph));
     c.disc(lx, ly, 7.0 * s as f32, lamp, 1.0);
     // separators
-    for sx in [b.lamp_left(), b.lamp_center().0 + (LAMP_W / 2 + SEP) * s - s] {
+    for sx in [b.lamp_left(), b.lamp_center().0 + b.ping_width() + (LAMP_W / 2 + SEP) * s - s] {
         c.rect(sx, b.y + 14 * s, s.max(1), b.h - 28 * s, FG, 0.14);
     }
 
@@ -622,7 +639,7 @@ pub fn draw(buf: &mut [u32], w: i32, h: i32, b: &Bar, st: &State) {
     // stop / disconnect
     let sr = b.stop_rect();
     let hv = st.hover == Hit::Stop;
-    c.round(sr.0, sr.1, sr.2, sr.3, 12 * s, RED, if hv { 0.95 } else { 0.75 });
+    c.round(sr.0, sr.1, sr.2, sr.3, 10 * s, RED, if hv { 1.0 } else { 0.87 });
     let q = 14 * s;
     c.round(sr.0 + (sr.2 - q) / 2, sr.1 + (sr.3 - q) / 2, q, q, 3 * s, 0x00_FF_FF_FF, 1.0);
 }
@@ -643,6 +660,21 @@ mod tests {
             assert!(b.x + b.w <= ww && b.y + b.h <= wh, "{b:?} in {ww}x{wh}");
             let (x0, x1, _) = b.track();
             assert!(x1 > x0, "track has width in {ww}");
+        }
+    }
+
+    #[test]
+    fn latency_label_never_takes_space_from_compact_controls() {
+        for scale in 1..=4 {
+            for ctl in [false,true] {
+                for width in 450..1600 {
+                    let b = Bar::with_control(width*scale, 750*scale, scale, ctl);
+                    if b.ping_width() > 0 {
+                        assert!(b.lamp_center().0 + b.ping_width() + 13*scale <= b.full_rect().0);
+                        assert!(b.track().1 + GAP*scale <= b.text_x());
+                    }
+                }
+            }
         }
     }
 

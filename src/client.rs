@@ -38,7 +38,7 @@ pub struct ClientOpts {
     pub cpu_convert: bool,
     /// Start in a normal window instead of borderless fullscreen.
     pub windowed: bool,
-    /// «Игра»: show frames at once and keep only a small sound cushion (F3 switches while watching).
+    /// «Игра»: short lip-sync hold and small sound cushion (F3 switches while watching).
     pub game: bool,
     /// The viewer window stays above all other windows, even when another one is picked (`--on-top`, key T).
     pub on_top: bool,
@@ -114,12 +114,14 @@ fn send_ping(sock: &UdpSocket, peer: SocketAddr, token: u32, sh: &Shared, out: &
     net::send_media(sock, out, peer);
 }
 
-/// Typical decode + convert + present time; the frame hold is shortened by this much.
-const DECODE_TIME: Duration = Duration::from_millis(5);
-/// Never hold video longer than this, even if audio buffering balloons.
-const MAX_SYNC_HOLD: Duration = Duration::from_millis(300);
+#[derive(Clone, Copy)]
+struct FrameTiming {
+    decode_start: Instant,
+    audio_time: Option<Instant>,
+}
 
 struct Picture {
+    timing: Option<FrameTiming>,
     w: u32,
     h: u32,
     px: Vec<u32>,
@@ -131,6 +133,7 @@ struct Picture {
 
 /// A decoded picture on its way to a converter thread.
 struct ConvJob {
+    timing: FrameTiming,
     seq: u64,
     frame: OwnedFrame,
     dw: u32,
@@ -149,6 +152,8 @@ struct Shared {
     rtt_us: AtomicU64,
     recv_bytes: AtomicU64,
     frames_decoded: AtomicU64,
+    frames_presented: AtomicU64,
+    decode_lead_us: AtomicU64,
     /// Reassembly counters (see reassembly::Stats), mirrored for the control thread.
     rx_received: AtomicU64,
     rx_missed: AtomicU64,
@@ -194,9 +199,9 @@ struct Shared {
     dropped_busy: AtomicU64,
     /// Per-interval timings for the diagnostics line.
     diag: Mutex<Diag>,
-    /// «Игра»: frames are not held back for lip sync (F3 toggles).
+    /// «Игра»: short, bounded lip-sync hold (F3 toggles).
     game: AtomicBool,
-    /// Remote control is on: the picture is shown at once like in «Игра» (the lip-sync wait would add ~0.1 s to
+    /// Remote control is on: the picture is shown at once (the lip-sync wait would add ~0.1 s to
     /// every move of the mouse).
     ctl_live: AtomicBool,
 }
@@ -207,6 +212,7 @@ struct Diag {
     convert: Acc,
     present: Acc,
     queue: Acc,
+    sync_error: Acc,
     jitter: JitterMeter,
     /// The same, but measured where it matters: when a new picture actually reaches the screen.
     shown: JitterMeter,
@@ -260,6 +266,9 @@ impl Shared {
 
 #[derive(Debug)]
 enum UserEv {
+    Preview,
+    Raise,
+    ToggleMute,
     Frame,
     Title(String),
     Exit,
@@ -309,6 +318,8 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
         rtt_us: AtomicU64::new(0),
         recv_bytes: AtomicU64::new(0),
         frames_decoded: AtomicU64::new(0),
+        frames_presented: AtomicU64::new(0),
+        decode_lead_us: AtomicU64::new(5000),
         rx_received: AtomicU64::new(0),
         rx_missed: AtomicU64::new(0),
         rx_recovered: AtomicU64::new(0),
@@ -332,7 +343,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                 crate::volume::ini_get(&crate::volume::read_settings(), "viewer_quality").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
             ) as u32,
         ),
-        picture: Mutex::new(Picture { w: 0, h: 0, px: Vec::new(), flash: false, seq: 0 }),
+        picture: Mutex::new(Picture { timing: None, w: 0, h: 0, px: Vec::new(), flash: false, seq: 0 }),
         qdepth: AtomicUsize::new(0),
         dec_mode: AtomicU8::new(0),
         net_level: AtomicU8::new(255),
@@ -461,7 +472,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                                 }
                                 net::PT_AUDIO3 => {
                                     if let (Some(q), Some(rx3)) = (&audio_q, arx3.as_mut()) {
-                                        rx3.on_datagram(Instant::now(), body, &mut |s, rate| q.push(s, rate));
+                                        rx3.on_datagram(Instant::now(), body, &mut |s, rate, seq| q.push_opus(s, rate, seq));
                                     }
                                 }
                                 net::PT_AUDIO if body.len() >= 10 => {
@@ -499,7 +510,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                 let rtt = Duration::from_micros(sh.rtt_us.load(Ordering::Relaxed));
                 if let (Some(q), Some(rx3)) = (&audio_q, arx3.as_mut()) {
                     rx3.set_rtt(rtt);
-                    rx3.tick(now, &mut |s, rate| q.push(s, rate));
+                    rx3.tick(now, &mut |s, rate, seq| q.push_opus(s, rate, seq));
                     let want = rx3.nacks(now);
                     if !want.is_empty() {
                         net::send_media(&sock, &crate::opusaudio::anack_packet(token, &want), peer);
@@ -547,6 +558,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
         });
     }
 
+    let viewer_volume = player.as_ref().map(|p| p.volume.clone());
     // Control: keyframe requests, pings, timeout, stats.
     {
         let sock = sock.clone();
@@ -555,6 +567,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
         std::thread::spawn(move || {
             let mut out = Vec::with_capacity(32);
             let mut tick = 0u64;
+            let mut last_mute = None;
             let mut stat_t = Instant::now();
             let (mut b0, mut f0) = (0u64, 0u64);
             // Totals at the previous status line: sent / complete / decoded frames, video fragments, audio datagrams.
@@ -573,7 +586,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                 // Once, before the first sleep: a friend host starts on the session key and switches to the
                 // pair key only after CAP_ENC. Say it immediately so that switch is not late.
                 net::write_header(&mut out, net::PT_CAPS, token);
-                out.push(if audio_on { net::CAP_OPUS } else { 0 } | if control { net::CAP_INPUT } else { 0 } | if enc { net::CAP_ENC } else { 0 });
+                out.push(if audio_on { net::CAP_OPUS | net::CAP_MEDIA_CLOCK } else { 0 } | if control { net::CAP_INPUT } else { 0 } | if enc { net::CAP_ENC } else { 0 });
                 net::send_media(&sock, &out, peer);
             }
             let mut quality_sent = u32::MAX;
@@ -582,6 +595,20 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
             while sh.running.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
                 tick += 1;
+                if ui::ipc() {
+                    if ui::take_raise() { let _ = proxy.send_event(UserEv::Raise); }
+                    if ui::take_mute() { let _ = proxy.send_event(UserEv::ToggleMute); }
+                    if let Some(v) = &viewer_volume {
+                        let muted = v.muted();
+                        if last_mute != Some(muted) {
+                            println!("@MUTED {}", muted as u8);
+                            last_mute = Some(muted);
+                        }
+                    }
+                    if tick % 4 == 0 && ui::preview_wanted() {
+                        let _ = proxy.send_event(UserEv::Preview);
+                    }
+                }
                 // The resolution we want and the height of our window ("auto" follows it): once a second, and at
                 // once when the choice changes.
                 let q = sh.quality.load(Ordering::Relaxed);
@@ -611,7 +638,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                     // Tell the host what we understand: Opus audio (it only sends Opus to viewers that say so)
                     // and remote control (it only sends control answers to viewers that say so).
                     net::write_header(&mut out, net::PT_CAPS, token);
-                    out.push(if audio_on { net::CAP_OPUS } else { 0 } | if control { net::CAP_INPUT } else { 0 } | if enc { net::CAP_ENC } else { 0 });
+                    out.push(if audio_on { net::CAP_OPUS | net::CAP_MEDIA_CLOCK } else { 0 } | if control { net::CAP_INPUT } else { 0 } | if enc { net::CAP_ENC } else { 0 });
                     net::send_media(&sock, &out, peer);
                 }
                 if tick % 5 == 0 {
@@ -662,7 +689,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                     let mut d = sh.diag.lock().unwrap();
                     let secs = stat_t.elapsed().as_secs_f64();
                     let b = sh.recv_bytes.load(Ordering::Relaxed);
-                    let f = sh.frames_decoded.load(Ordering::Relaxed);
+                    let f = sh.frames_presented.load(Ordering::Relaxed);
                     let (rx, miss, rec) = (
                         sh.rx_received.load(Ordering::Relaxed),
                         sh.rx_missed.load(Ordering::Relaxed),
@@ -694,16 +721,24 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                     ));
                     (sent0, comp0, dec0, vrx0, vmiss0, alost0, aexp0) = (sent, comp, decall, rx, miss, alost, aexp);
                     let fps = (f - f0) as f64 / secs;
+                    let h = sh.video_size.load(Ordering::Relaxed) as u32;
+                    if ui::ipc() && h > 0 { println!("@STREAMINFO {h}p · {fps:.0} FPS"); }
                     let (dec_ms, dec_max, _) = d.decode.take();
                     let (conv_ms, conv_max, _) = d.convert.take();
                     let (pres_ms, pres_max, _) = d.present.take();
                     let (q_avg, q_max, _) = d.queue.take();
+                    let (av_avg, av_peak, av_n) = d.sync_error.take();
                     let (jit, gap, stalls) = d.jitter.take();
                     let (sjit, sgap, _) = d.shown.take();
                     drop(d);
                     let mode = sh.dec_mode.load(Ordering::Relaxed) as usize;
+                    let sync = if av_n != 0 {
+                        format!(" · отклонение показа от аудиочасов (ср/макс) {av_avg:.1}/{av_peak:.1} мс")
+                    } else {
+                        String::new()
+                    };
                     let diag = format!(
-                        "Декодер: {} · цвет+масштаб на: {} · картинка {} → {} · декод {:.1}/{:.0} мс · цвет+масштаб {:.1}/{:.0} мс · показ {:.1}/{:.0} мс · очередь {:.1}/{:.0} кадр. · пропущено: догоняя {}, переполнение {}, конвертер занят {} · разброс кадров {:.1} мс, макс. пауза {:.0} мс, пауз >0,1 с: {} · на экране: разброс {:.1} мс, макс. пауза {:.0} мс",
+                        "Декодер: {} · цвет+масштаб на: {} · картинка {} → {} · декод {:.1}/{:.0} мс · цвет+масштаб {:.1}/{:.0} мс · показ {:.1}/{:.0} мс · очередь {:.1}/{:.0} кадр. · пропущено: догоняя {}, переполнение {}, конвертер занят {} · разброс кадров {:.1} мс, макс. пауза {:.0} мс, пауз >0,1 с: {} · на экране: разброс {:.1} мс, макс. пауза {:.0} мс{sync}",
                         DEC_NAMES[mode.min(3)],
                         ConvPath::from_code(sh.conv_mode.load(Ordering::Relaxed)).name(),
                         size_str(sh.video_size.load(Ordering::Relaxed)),
@@ -807,6 +842,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                                         let fresh = job.seq >= p.seq;
                                         if fresh {
                                             p.seq = job.seq;
+                                            p.timing = Some(job.timing);
                                             p.w = job.dw;
                                             p.h = job.dh;
                                             std::mem::swap(&mut p.px, &mut px);
@@ -849,11 +885,12 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
             let mut last_arrived: Option<Instant> = None;
             let mut interval = 0.0f64; // smoothed seconds between frames
             for (data, key, arrived) in frame_rx {
+                let (data, stamp) = crate::media_clock::unpack(&data);
                 let waiting = sh.qdepth.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
                 // The host fell back from the video card (HEVC) to the processor (H.264) or back: the keyframe's
                 // parameter sets tell which codec this stream is, and the decoder follows.
                 if key {
-                    if let Some(kind) = crate::encsel::detect_codec(&data) {
+                    if let Some(kind) = crate::encsel::detect_codec(data) {
                         if kind != dec.codec {
                             match Decoder::new(hw && !gpu_failed, kind) {
                                 Ok(d) => {
@@ -871,18 +908,23 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                 // conversion and drawing. The picture on screen then jumps to the newest frame instead of
                 // lagging by the whole backlog.
                 //
-                // Lip sync: sound sits in its jitter buffer for a while, so every frame is held just as long
-                // after its arrival. That keeps several frames queued, which is normal and not "behind": a frame
-                // counts as late only when it is already past its own due time.
-                // «Игра»: shown at once (sound may trail by its small cushion); «Кино»: held for lip sync.
-                let hold = if sh.game.load(Ordering::Relaxed) || sh.ctl_live.load(Ordering::Relaxed) {
-                    Duration::ZERO
-                } else {
-                    sync_q.as_ref().map_or(Duration::ZERO, |q| q.delay().saturating_sub(DECODE_TIME).min(MAX_SYNC_HOLD))
+                // Schedule against the same Opus samples on both PCs. The
+                // first-fragment time is only a fallback for older senders.
+                let schedule = || {
+                    let presentation = stamp.and_then(|s| sync_q.as_ref()?.presentation(s));
+                    let fallback = if presentation.is_some() { Duration::ZERO } else {
+                        sync_q.as_ref().map_or(Duration::ZERO, |q| q.delay())
+                    };
+                    let due = crate::media_clock::due(
+                        arrived, presentation, fallback, sh.game.load(Ordering::Relaxed),
+                        sh.ctl_live.load(Ordering::Relaxed), Duration::from_micros(sh.decode_lead_us.load(Ordering::Relaxed)),
+                    );
+                    (due, presentation)
                 };
-                let due = arrived + hold;
+                let (mut due, mut presentation) = schedule();
+                let hold = due.saturating_duration_since(arrived);
                 let now = Instant::now();
-                // How deep the queue normally is depends on the frame rate (30 / 60 / 144): measure it.
+                // Normal queue depth varies with frame rate (30 / 60 / 120 / 144).
                 if let Some(prev) = last_arrived.replace(arrived) {
                     let dt = arrived.saturating_duration_since(prev).as_secs_f64().clamp(1.0 / 240.0, 1.0 / 24.0);
                     interval = if interval == 0.0 { dt } else { interval + (dt - interval) * 0.05 };
@@ -892,19 +934,29 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                 if !show {
                     sh.dropped_catchup.fetch_add(1, Ordering::Relaxed);
                 }
-                if due > now {
-                    std::thread::sleep(due - now);
+                // A buffer trim, F3 or remote control can change the deadline while we wait.
+                // Re-read at audio packet boundaries, without extending a wait indefinitely.
+                if show {
+                    let ceiling = due + Duration::from_millis(10);
+                    loop {
+                        let left = due.min(ceiling).saturating_duration_since(Instant::now());
+                        if left.is_zero() || !sh.running.load(Ordering::Relaxed) { break; }
+                        std::thread::sleep(left.min(Duration::from_millis(10)));
+                        if left <= Duration::from_millis(10) { break; }
+                        (due, presentation) = schedule();
+                    }
                 }
                 if done {
                     break;
                 }
                 let t0 = Instant::now();
+                let timing = FrameTiming { decode_start: t0, audio_time: presentation };
                 let mut conv_us = 0u64;
                 if !guard.active() {
                     gpu = None; // release the D3D objects once the GPU path is off
                 }
                 dec.hw_passthrough = guard.active();
-                let r = dec.decode(&data, show, |f| {
+                let r = dec.decode(data, show, |f| {
                     sh.video_size.store(((f.width.max(0) as u64) << 32) | f.height.max(0) as u64, Ordering::Relaxed);
                     let ws = sh.win_size.load(Ordering::Relaxed);
                     let (ww, wh) = ((ws >> 32) as u32, ws as u32);
@@ -954,7 +1006,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                     let mut cpu_owned: Option<OwnedFrame> = None;
                     if !gpu_done && pooled {
                         // Hand the picture to a converter thread; if both are busy this one isn't shown.
-                        if busy.load(Ordering::Relaxed) > CONVERTERS {
+                        if busy.load(Ordering::Relaxed) >= CONVERTERS {
                             sh.dropped_busy.fetch_add(1, Ordering::Relaxed);
                             return;
                         }
@@ -962,7 +1014,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                         if let Ok(frame) = owned {
                             seq += 1;
                             busy.fetch_add(1, Ordering::Relaxed);
-                            if job_tx.try_send(ConvJob { seq, frame, dw, dh }).is_err() {
+                            if job_tx.try_send(ConvJob { seq, frame, dw, dh, timing }).is_err() {
                                 busy.fetch_sub(1, Ordering::Relaxed);
                                 sh.dropped_busy.fetch_add(1, Ordering::Relaxed);
                             }
@@ -1000,6 +1052,7 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                         // from redraws on this path too.
                         seq += 1;
                         p.seq = seq;
+                        p.timing = Some(timing);
                     }
                     let _ = proxy.send_event(UserEv::Frame);
                     let n = sh.frames_decoded.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1018,8 +1071,8 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                     }
                 });
                 let total = t0.elapsed().as_micros() as u64;
-                if r.is_ok() {
-                    sh.frames_decoded_all.fetch_add(1, Ordering::Relaxed);
+                if let Ok(n) = &r {
+                    sh.frames_decoded_all.fetch_add(*n as u64, Ordering::Relaxed);
                 }
                 {
                     let mut d = sh.diag.lock().unwrap();
@@ -1039,24 +1092,32 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
                         (false, 0)
                     }
                 };
+                let stalled = watch.on_packet(ok, pictures);
+                if watch.request_key() {
+                    log_line("Декодер перестал выдавать кадры. Запрашиваю ключевой кадр.");
+                    sh.want_resync.store(true, Ordering::Relaxed);
+                }
                 if dec.hardware && !gpu_failed {
                     // FFmpeg may have quietly used its CPU decoder although the GPU device exists.
                     if pictures > 0 && !dec.hw_active && sh.dec_mode.load(Ordering::Relaxed) == 1 {
                         sh.dec_mode.store(2, Ordering::Relaxed);
                         println!("Видеокарта не смогла декодировать этот поток — работает процессор.");
                     }
-                    if watch.on_packet(ok, pictures) && sh.dec_mode.load(Ordering::Relaxed) != 2 {
-                        gpu_failed = true;
+                    if stalled && sh.dec_mode.load(Ordering::Relaxed) != 2 {
                         match Decoder::new(false, dec.codec) {
                             Ok(d) => {
                                 println!("Декодер видеокарты не работает — перехожу на процессор.");
                                 dec = d;
+                                gpu_failed = true;
                                 sh.dec_mode.store(3, Ordering::Relaxed);
-                                sh.want_resync.store(true, Ordering::Relaxed); // the new decoder needs a keyframe
                             }
                             Err(e) => eprintln!("декодер процессора: {e:#}"),
                         }
                     }
+                }
+                if stalled {
+                    watch = HwWatch::new();
+                    sh.want_resync.store(true, Ordering::Relaxed);
                 }
             }
         });
@@ -1089,6 +1150,10 @@ fn view(sock: Arc<UdpSocket>, peer: SocketAddr, token: u32, o: ClientOpts) -> Re
         bar_drawn: true,
         cursor_shown: true,
         shown_seq: 0,
+        front_size: (0, 0),
+        preview_tx: None,
+        front_seq: 0,
+        front: Vec::new(),
         relative_mode: false,
         audio_q: window_q,
         started: Instant::now(),
@@ -1157,6 +1222,10 @@ struct App {
     cursor_shown: bool,
     /// `Picture::seq` last put on screen (tells a new frame from a redraw of the bar).
     shown_seq: u64,
+    front_size: (usize, usize),
+    preview_tx: Option<ui::PreviewTx>,
+    front_seq: u64,
+    front: Vec<u32>,
     /// Controlling with raw motion (the host's cursor is hidden) rather than by the pointer's position.
     relative_mode: bool,
     /// The sound queue, for switching «Кино» / «Игра» (F3).
@@ -1600,6 +1669,28 @@ impl ApplicationHandler<UserEv> for App {
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEv) {
         match ev {
+            UserEv::Raise => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+            }
+            UserEv::ToggleMute => {
+                if let Some(v) = &self.volume {
+                    v.toggle_mute();
+                    volume::save(v);
+                    if let Some(w) = &self.window { w.request_redraw(); }
+                }
+            }
+            UserEv::Preview => {
+                // Only sample the buffer already presented, without locking the decoder.
+                if ui::preview_wanted() {
+                    if let Some(pic) = crate::preview::sample_front(&self.front, self.front_size) {
+                        let tx = self.preview_tx.get_or_insert_with(|| ui::preview_worker().0);
+                        let _ = tx.try_send(pic);
+                    }
+                }
+            }
             UserEv::Frame => {
                 if let Some(w) = &self.window {
                     w.request_redraw();
@@ -1710,7 +1801,7 @@ impl ApplicationHandler<UserEv> for App {
                 let game = !self.sh.game.load(Ordering::Relaxed);
                 self.sh.game.store(game, Ordering::Relaxed);
                 if let Some(q) = &self.audio_q {
-                    q.set_game(game);
+                    q.set_game(game || self.sh.ctl_live.load(Ordering::Relaxed));
                 }
                 crate::volume::write_setting("viewer_mode", if game { "game" } else { "movie" });
                 if let Some(w) = &self.window {
@@ -2068,27 +2159,37 @@ impl App {
         let mut p = self.sh.picture.lock().unwrap();
         let flash = std::mem::take(&mut p.flash);
         let new_picture = p.seq != self.shown_seq;
-        self.shown_seq = p.seq;
+        let seq = p.seq;
         let (pw, ph) = (p.w as usize, p.h as usize);
-        if pw == 0 || p.px.len() < pw * ph {
+        let timing = p.timing;
+        // Swap buffers while holding the lock. A slow zoom or window resize
+        // must not stall the decoder or either of the converter threads.
+        if self.front_seq != seq {
+            std::mem::swap(&mut self.front, &mut p.px);
+            self.front_size = (pw, ph);
+            self.front_seq = seq;
+        }
+        drop(p);
+        if pw == 0 || self.front.len() < pw * ph {
             buf.fill(0);
         } else if self.zoom > 1.0 {
-            crate::scale::blit_zoom(&mut buf, ww, wh, &p.px, pw, ph, self.zoom, self.zoom_origin);
+            crate::scale::blit_zoom(&mut buf, ww, wh, &self.front, pw, ph, self.zoom, self.zoom_origin);
+        } else if (pw, ph) == (ww, wh) {
+            buf[..ww * wh].copy_from_slice(&self.front[..pw * ph]);
         } else if !crate::scale::matches_window(pw, ph, ww, wh) {
             // The window was resized and the decoder has not caught up yet: stretch smoothly instead of black bars.
-            crate::scale::blit_fit(&mut buf, ww, wh, &p.px, pw, ph);
+            crate::scale::blit_fit(&mut buf, ww, wh, &self.front, pw, ph);
         } else {
             let (ox, oy) = ((ww - pw) / 2, (wh - ph) / 2);
             buf[..oy * ww].fill(0);
             for y in 0..ph {
                 let row = &mut buf[(oy + y) * ww..(oy + y + 1) * ww];
                 row[..ox].fill(0);
-                row[ox..ox + pw].copy_from_slice(&p.px[y * pw..(y + 1) * pw]);
+                row[ox..ox + pw].copy_from_slice(&self.front[y * pw..(y + 1) * pw]);
                 row[ox + pw..].fill(0);
             }
             buf[(oy + ph) * ww..].fill(0);
         }
-        drop(p);
         let opacity = if self.drag || self.picker || self.quality_menu || self.hover != Hit::Outside {
             1.0
         } else {
@@ -2114,6 +2215,8 @@ impl App {
             };
             let geom = Bar::with_control(ww as i32, wh as i32, sc, ctl.is_some());
             bar::draw(&mut buf, ww as i32, wh as i32, &geom, &st);
+            crate::overlay::bar_ping(&mut crate::overlay::Buf { px: &mut buf, w: ww as i32, h: wh as i32 },
+                &geom, self.sh.rtt_us.load(Ordering::Relaxed), opacity);
             // The quality chip above the bar's right end, and its menu.
             if !self.picker && !self.captured {
                 let mut ob = crate::overlay::Buf { px: &mut buf, w: ww as i32, h: wh as i32 };
@@ -2122,7 +2225,7 @@ impl App {
                 let px = 13.0 * sc as f32;
                 let ty = |r: (i32, i32, i32, i32)| r.1 + (r.3 - (px * 1.2) as i32) / 2;
                 let inside = |r: (i32, i32, i32, i32)| self.cursor.0 >= r.0 && self.cursor.0 < r.0 + r.2 && self.cursor.1 >= r.1 && self.cursor.1 < r.1 + r.3;
-                ob.round(chip.0, chip.1, chip.2, chip.3, chip.3 / 2, 0x00_2B_2D_31, 0.92 * opacity);
+                ob.round(chip.0, chip.1, chip.2, chip.3, chip.3 / 2, 0x00_15_1D_2E, 0.92 * opacity);
                 if inside(chip) || self.quality_menu {
                     ob.round(chip.0, chip.1, chip.2, chip.3, chip.3 / 2, 0x00_F2_F3_F5, 0.10 * opacity);
                 }
@@ -2131,20 +2234,20 @@ impl App {
                 ob.text(chip.0 + (chip.2 - tw) / 2, ty(chip), px, &label, 0x00_F2_F3_F5, opacity);
                 if self.quality_menu {
                     let (top, last) = (rows[0], rows[rows.len() - 1]);
-                    ob.round(top.0, top.1 - 4 * sc, top.2, last.1 + last.3 - top.1 + 8 * sc, 10 * sc, 0x00_2B_2D_31, 0.97);
+                    ob.round(top.0, top.1 - 4 * sc, top.2, last.1 + last.3 - top.1 + 8 * sc, 10 * sc, 0x00_15_1D_2E, 0.97);
                     for (r, (v, name)) in rows.iter().zip(crate::quality::CHOICES) {
                         if inside(*r) {
                             ob.round(r.0 + 4 * sc, r.1, r.2 - 8 * sc, r.3, 6 * sc, 0x00_F2_F3_F5, 0.12);
                         }
                         let on = v == q;
                         if on {
-                            ob.disc(r.0 + 16 * sc, r.1 + r.3 / 2, 3.5 * sc as f32, 0x00_9A_A7_FF, 1.0);
+                            ob.disc(r.0 + 16 * sc, r.1 + r.3 / 2, 3.5 * sc as f32, 0x00_A6_AF_FF, 1.0);
                         }
-                        ob.text(r.0 + 30 * sc, ty(*r), px, name, if on { 0x00_9A_A7_FF } else { 0x00_F2_F3_F5 }, 1.0);
+                        ob.text(r.0 + 30 * sc, ty(*r), px, name, if on { 0x00_A6_AF_FF } else { 0x00_F2_F3_F5 }, 1.0);
                     }
                 }
             }
-            if geom.ctl_w > 90 * sc {
+            if geom.ctl_w > 90 {
                 if let Some((on, allowed, _, pad_ok, kbm_ok)) = ctl {
                     let mut ob = crate::overlay::Buf { px: &mut buf, w: ww as i32, h: wh as i32 };
                     let col = if on && allowed { 0x00_FF_FF_FF } else if on { 0x00_F0_B4_3C } else { 0x00_E8_EA_EE };
@@ -2224,9 +2327,25 @@ impl App {
         let sticker_on_pointer = self.armed.is_some() && over_picture;
         let laser_on_pointer = self.laser && over_picture && self.input.laser_visible();
         let want_cursor = if self.captured { !self.relative_mode } else { !hide && !sticker_on_pointer && !laser_on_pointer };
-        let _ = buf.present();
-        if new_picture {
-            self.sh.diag.lock().unwrap().shown.feed(self.sh.start.elapsed().as_micros() as u64);
+        if buf.present().is_ok() && new_picture {
+            self.shown_seq = seq;
+            self.sh.frames_presented.fetch_add(1, Ordering::Relaxed);
+            let mut diag = self.sh.diag.lock().unwrap();
+            let now = Instant::now();
+            diag.shown.feed(now.duration_since(self.sh.start).as_micros() as u64);
+            if let Some(timing) = timing {
+                // Learn the viewer's decode + scale + present cost, rejecting
+                // large pauses (minimized, resize, first decoder startup).
+                let us = now.duration_since(timing.decode_start).as_micros() as u64;
+                if us < 30_000 {
+                    let old = self.sh.decode_lead_us.load(Ordering::Relaxed);
+                    self.sh.decode_lead_us.store((old * 15 + us + 8) / 16, Ordering::Relaxed);
+                }
+                if let Some(audio) = timing.audio_time {
+                    let err = now.saturating_duration_since(audio).max(audio.saturating_duration_since(now));
+                    diag.sync_error.add(err.as_micros() as u64);
+                }
+            }
         }
         if self.cursor_shown != want_cursor {
             self.cursor_shown = want_cursor;
@@ -2270,6 +2389,7 @@ pub fn overlay_preview(out: &std::path::Path, panel: bool, on: bool) -> std::io:
     };
     let geom = Bar::with_control(ww as i32, wh as i32, 1, true);
     bar::draw(&mut buf, ww as i32, wh as i32, &geom, &st);
+    crate::overlay::bar_ping(&mut crate::overlay::Buf { px: &mut buf, w: ww as i32, h: wh as i32 }, &geom, 18000, 1.0);
     let mut ob = crate::overlay::Buf { px: &mut buf, w: ww as i32, h: wh as i32 };
     let label = match st.ctl {
         Some(c) => c.label(),

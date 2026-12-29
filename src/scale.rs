@@ -97,7 +97,19 @@ pub fn shrink_bgra(src: &[u8], sw: usize, sh: usize, sstride: usize, dst: &mut [
                 break;
             }
             let out = &mut out[..dw * 4];
-            if boxy {
+            if sw == 2 * dw && sh == 2 * dh {
+                // Exact 2x (4K -> 1080p). Contiguous 2x2 blocks, no column lookup
+                // or variable division. LLVM can vectorize across output pixels.
+                let start = 2 * y * sstride;
+                let a = &src[start..][..sw * 4];
+                let b = &src[start + sstride..][..sw * 4];
+                for ((p, q), o) in a.chunks_exact(8).zip(b.chunks_exact(8)).zip(out.chunks_exact_mut(4)) {
+                    for c in 0..3 {
+                        o[c] = ((p[c] as u16 + p[c + 4] as u16 + q[c] as u16 + q[c + 4] as u16 + 2) >> 2) as u8;
+                    }
+                    o[3] = 255;
+                }
+            } else if boxy {
                 let y0 = y * sh / dh;
                 let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
                 for (o, &(x0, x1)) in out.chunks_exact_mut(4).zip(&xs) {
@@ -135,10 +147,13 @@ pub fn shrink_bgra(src: &[u8], sw: usize, sh: usize, sstride: usize, dst: &mut [
         return;
     }
     std::thread::scope(|sc| {
-        for (i, rows) in dst.chunks_mut(dstride * per).enumerate() {
+        // The capture thread can work on the first band instead of idling.
+        let (first, rest) = dst.split_at_mut((dstride * per).min(dst.len()));
+        for (i, rows) in rest.chunks_mut(dstride * per).enumerate() {
             let band = &band;
-            sc.spawn(move || band(i * per, rows));
+            sc.spawn(move || band((i + 1) * per, rows));
         }
+        band(0, first);
     });
 }
 
@@ -251,6 +266,24 @@ mod tests {
         // short buffers are left alone
         shrink_bgra(&src[..10], sw, sh, sstride, &mut d, 6, 6, 24, 2);
         shrink_bgra(&src, sw, sh, sstride, &mut [0u8; 8], 6, 6, 24, 2);
+    }
+
+    #[test]
+    fn half_size_exact_average_with_padding_and_odd_output() {
+        let src: Vec<u8> = (0..6 * 43).map(|x| ((x * 71 + 5) % 256) as u8).collect();
+        let mut out = [42; 3 * 22];
+        shrink_bgra(&src, 10, 6, 43, &mut out, 5, 3, 22, 3);
+        for y in 0..3 {
+            for x in 0..5 {
+                for c in 0..3 {
+                    let i = y * 86 + x * 8 + c;
+                    let sum: usize = [0, 4, 43, 47].into_iter().map(|k| src[i + k] as usize).sum();
+                    assert_eq!(out[y * 22 + x * 4 + c], ((sum + 2) / 4) as u8);
+                }
+                assert_eq!(out[y * 22 + x * 4 + 3], 255);
+            }
+            assert_eq!(&out[y * 22 + 20..][..2], &[42, 42]);
+        }
     }
 
     #[test]

@@ -17,6 +17,32 @@ pub fn preview_size(cw: u32, ch: u32) -> (u32, u32) {
     (w, h)
 }
 
+/// Sample a local softbuffer frame (0x00RRGGBB). Only called on GUI preview requests.
+pub fn sample_front(pixels: &[u32], (width, height): (usize, usize)) -> Option<(u32, u32, Vec<u8>)> {
+    if width == 0 || height == 0 || pixels.len() < width.checked_mul(height)? { return None; }
+    let (w, h) = preview_size(width.try_into().ok()?, height.try_into().ok()?);
+    if w == 0 || h == 0 { return None; }
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h as usize {
+        let row = y * height / h as usize * width;
+        for x in 0..w as usize {
+            let px = pixels[row + x * width / w as usize];
+            rgb.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+        }
+    }
+    Some((w, h, rgb))
+}
+
+#[test]
+fn front_preview_rejects_partial_frames_and_preserves_rgb() {
+    assert!(sample_front(&[], (0,0)).is_none());
+    assert!(sample_front(&[0; 3], (2,2)).is_none());
+    let (w,h,rgb) = sample_front(&[0x00aabbcc, 0, 0, 0x00ff0077], (2,2)).unwrap();
+    assert_eq!(w,h);
+    assert_eq!(&rgb[..3], &[170,187,204]);
+    assert_eq!(&rgb[rgb.len()-3..], &[255,0,119]);
+}
+
 /// BGRA rows (`stride` bytes apart) -> tightly packed RGB.
 pub fn pack_rgb(bgra: &[u8], w: u32, h: u32, stride: usize, out: &mut Vec<u8>) {
     out.clear();
