@@ -1446,7 +1446,13 @@ mod tests {
     fn real_relay_friends_roundtrip() {
         let mut a = Book::generate("Хост-тест");
         let mut b = Book::generate("Зритель-тест");
-        let poll = |topic: &str, since: &str| parse_relay(&crate::ntfy::poll_since(topic, since).expect("poll"));
+        // The read position after each poll (all servers at once), as the window keeps it.
+        let last = std::cell::RefCell::new(String::new());
+        let poll = |topic: &str, since: &str| {
+            let raw = crate::ntfy::poll_since(topic, since).expect("poll");
+            *last.borrow_mut() = crate::ntfy::cursor_after(&raw).expect("cursor line");
+            parse_relay(&raw)
+        };
         // B pastes A's code: hello to A's inbox + B's presence on the pair.
         let hello = b.add(&a.code()).unwrap();
         crate::ntfy::post(&hello.topic, &hello.body).expect("post hello");
@@ -1468,7 +1474,7 @@ mod tests {
         let b_sees: Vec<_> = lines.iter().filter_map(|l| b.open_pair(&a.me.id, &l.message)).collect();
         assert_eq!(a_sees, vec![PairEvent::Presence { unix: 1000, name: "Зритель-тест".into() }]);
         assert_eq!(b_sees, vec![PairEvent::Presence { unix: 1001, name: "Хост-тест".into() }]);
-        let since = next_since("", &lines).to_string();
+        let since = last.borrow().clone();
         // A invites, B answers; each sees only the other's.
         let inv = a.invite(&b.me.id, InviteKind::Offer, "Hcode-real", 1002).unwrap();
         crate::ntfy::post(&inv.topic, &inv.body).expect("post");
@@ -1481,14 +1487,14 @@ mod tests {
         });
         let got = got.expect("B gets the invite");
         assert_eq!(got.code, "Hcode-real");
-        let since = next_since(&since, &lines).to_string();
+        let since = last.borrow().clone();
         let ans = b.answer(&a.me.id, &got.nonce, "Ccode-real").unwrap();
         crate::ntfy::post(&ans.topic, &ans.body).expect("post");
         std::thread::sleep(std::time::Duration::from_secs(2));
         let lines = poll(&pair, &since);
         let answer = lines.iter().find_map(|l| a.open_pair(&b.me.id, &l.message));
         assert_eq!(answer, Some(PairEvent::Answer { nonce: got.nonce.clone(), code: "Ccode-real".into() }));
-        let since = next_since(&since, &lines).to_string();
+        let since = last.borrow().clone();
         let profile = Profile { name: a.me.name.clone(), status: "Тест профиля".into(), avatar: 7, photo: vec![42; 1600] };
         a.profiles.insert(a.me.id, profile.clone());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -1498,7 +1504,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let lines = poll(&pair, &since);
         assert!(lines.iter().any(|l| matches!(b.open_pair(&a.me.id, &l.message), Some(PairEvent::Profile { profile: got, .. }) if got == profile)));
-        let since = next_since(&since, &lines).to_string();
+        let since = last.borrow().clone();
         let (request, nonce) = b.request_watch(&a.me.id, now).unwrap();
         crate::ntfy::post(&request.topic, &request.body).expect("post watch request");
         std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1507,7 +1513,7 @@ mod tests {
         let mut inbox = WatchInbox::default();
         for l in &lines { if let Some(PairEvent::WatchRequest { unix, nonce }) = a.open_pair(&b.me.id, &l.message) { inbox.receive(b.me.id, unix, nonce, now); } }
         assert_eq!(inbox.pending.len(), 1);
-        let since = next_since(&since, &lines).to_string();
+        let since = last.borrow().clone();
         let cancel = b.cancel_watch(&a.me.id, &nonce, now).unwrap();
         crate::ntfy::post(&cancel.topic, &cancel.body).expect("post cancel");
         std::thread::sleep(std::time::Duration::from_secs(2));

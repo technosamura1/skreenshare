@@ -119,10 +119,29 @@ pub fn preview_line(line: &str) {
     }
 }
 
-static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// Both preview sources use the same bounded, non-blocking compression queue.
+pub type PreviewTx = std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)>;
+pub fn preview_worker() -> (PreviewTx, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(1);
+    let th = std::thread::spawn(move || {
+        for (w, h, rgb) in rx {
+            if let Ok(packed) = zstd::bulk::compress(&rgb, 1) {
+                preview_line(&crate::preview::encode_line(w, h, &packed));
+            }
+        }
+    });
+    (tx, th)
+}
+
+static MUTE_REQ: AtomicBool = AtomicBool::new(false);
+static RAISE_REQ: AtomicBool = AtomicBool::new(false);
+pub fn take_mute() -> bool { MUTE_REQ.swap(false, Ordering::Relaxed) }
+pub fn take_raise() -> bool { RAISE_REQ.swap(false, Ordering::Relaxed) }
+
 /// Time of the GUI's latest "PREVIEW" heartbeat as ms + 1 (0 = never).
 static PREVIEW_BEAT: AtomicU64 = AtomicU64::new(0);
 
+static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 fn clock_ms() -> u64 {
     CLOCK.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
@@ -165,7 +184,7 @@ fn request_stop() {
     }
 }
 
-/// A control line from the GUI (`STOP`, or the `PREVIEW` heartbeat). Returns true for STOP.
+/// A local GUI control line. Only STOP terminates the session.
 /// Also used by the relay code-wait, whose stdin reader may swallow one line after the pairing finished.
 pub fn control_line(l: &str) -> bool {
     match l.trim() {
@@ -173,6 +192,8 @@ pub fn control_line(l: &str) -> bool {
             request_stop();
             true
         }
+        "MUTE" => { MUTE_REQ.fetch_xor(true, Ordering::Relaxed); false }
+        "RAISE" => { RAISE_REQ.store(true, Ordering::Relaxed); false }
         "PREVIEW" => {
             PREVIEW_BEAT.store(clock_ms() + 1, Ordering::Relaxed);
             false
@@ -217,7 +238,7 @@ pub fn control_line(l: &str) -> bool {
 fn control_during_wait(l: &str) -> Option<bool> {
     let t = l.trim();
     let is = t == "STOP"
-        || t == "PREVIEW"
+        || matches!(t, "PREVIEW" | "MUTE" | "RAISE")
         || t.starts_with("CONTROL")
         || t.starts_with("AUDIO")
         || t.starts_with("MEDIAKEY ")
@@ -537,4 +558,17 @@ pub fn report_nat(nat: &net::NatInfo) {
     if nat.symmetric {
         println!("Внимание: у вас «симметричный» NAT (часто у мобильного интернета) — прямое соединение может не получиться.");
     }
+}
+
+#[test]
+fn viewer_shortcuts_are_one_shot_and_do_not_stop_the_session() {
+    assert_eq!(control_during_wait("RAISE"), Some(false));
+    assert!(take_raise());
+    assert!(!take_raise());
+    assert!(!control_line("MUTE"));
+    assert!(take_mute());
+    assert!(!take_mute());
+    assert!(!control_line("MUTE"));
+    assert!(!control_line("MUTE"));
+    assert!(!take_mute());
 }

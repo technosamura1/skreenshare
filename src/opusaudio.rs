@@ -87,6 +87,12 @@ impl Tx {
         })
     }
 
+    /// Distance from the newest PCM sample to the end of the last encoded audio.
+    pub fn tail_delay(&self) -> Duration {
+        let samples = self.pending.len() / 2 + self.enc.lookahead() as usize;
+        Duration::from_secs_f64(samples as f64 / opus::RATE as f64)
+    }
+
     pub fn push(&mut self, samples: &[i16], mut send: impl FnMut(&[u8])) {
         self.pending.extend_from_slice(samples);
         let mut used = 0;
@@ -188,7 +194,7 @@ impl Rx {
     }
 
     /// `body` is the datagram without its header. `sink` gets 48 kHz interleaved stereo in playback order.
-    pub fn on_datagram(&mut self, now: Instant, body: &[u8], sink: &mut impl FnMut(&[i16], u32)) {
+    pub fn on_datagram(&mut self, now: Instant, body: &[u8], sink: &mut impl FnMut(&[i16], u32, u32)) {
         let Some((seq, frames)) = parse(body) else { return };
         let expect = *self.next.get_or_insert(seq);
         self.stats.received += 1;
@@ -231,26 +237,26 @@ impl Rx {
     }
 
     /// Time passes without new datagrams: give up on holes that waited long enough.
-    pub fn tick(&mut self, now: Instant, sink: &mut impl FnMut(&[i16], u32)) {
+    pub fn tick(&mut self, now: Instant, sink: &mut impl FnMut(&[i16], u32, u32)) {
         self.drain(now, sink);
     }
 
-    fn decode(&mut self, data: Option<&[u8]>, sink: &mut impl FnMut(&[i16], u32)) {
+    fn decode(&mut self, seq: u32, data: Option<&[u8]>, sink: &mut impl FnMut(&[i16], u32, u32)) {
         self.pcm.clear();
         if self.dec.decode(data, false, &mut self.pcm).is_ok() && !self.pcm.is_empty() {
-            sink(&self.pcm, opus::RATE);
+            sink(&self.pcm, opus::RATE, seq);
         }
     }
 
-    fn drain(&mut self, now: Instant, sink: &mut impl FnMut(&[i16], u32)) {
+    fn drain(&mut self, now: Instant, sink: &mut impl FnMut(&[i16], u32, u32)) {
         loop {
             let Some(next) = self.next else { return };
             if let Some(h) = self.held.remove(&next) {
                 if !h.direct {
                     self.stats.recovered += 1;
                 }
-                self.decode(Some(&h.data), sink);
-                self.next = Some(next + 1);
+                self.decode(next, Some(&h.data), sink);
+                self.next = Some(next.wrapping_add(1));
                 self.hole_since = None;
                 continue;
             }
@@ -265,9 +271,9 @@ impl Rx {
                 return;
             }
             self.stats.concealed += 1;
-            self.decode(None, sink);
+            self.decode(next, None, sink);
             self.asked.remove(&next);
-            self.next = Some(next + 1);
+            self.next = Some(next.wrapping_add(1));
             // consecutive missing frames of the same hole are overdue as well: hole_since stays
         }
     }
@@ -350,7 +356,7 @@ mod tests {
         }
         fn feed(&mut self, body: &[u8]) {
             let out = &mut self.out;
-            self.rx.on_datagram(self.t, body, &mut |s, r| {
+            self.rx.on_datagram(self.t, body, &mut |s, r, _| {
                 assert_eq!(r, 48_000);
                 out.extend_from_slice(s)
             });
@@ -358,7 +364,7 @@ mod tests {
         fn advance(&mut self, ms: u64) {
             self.t += Duration::from_millis(ms);
             let out = &mut self.out;
-            self.rx.tick(self.t, &mut |s, _| out.extend_from_slice(s));
+            self.rx.tick(self.t, &mut |s, _, _| out.extend_from_slice(s));
         }
     }
 

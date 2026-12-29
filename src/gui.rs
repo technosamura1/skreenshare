@@ -1,5 +1,7 @@
 // Launcher window (egui). Streaming itself runs in child processes (`host --ipc` / `client --ipc`),
 // which keeps the fast viewer path untouched and lets the GUI stop them cleanly.
+mod lounge;
+mod studio;
 use crate::audiosel;
 use crate::capture;
 use crate::netq;
@@ -62,8 +64,6 @@ struct Palette {
     btn: Color32,
     btn_hover: Color32,
     btn_press: Color32,
-    /// The chosen option of the segmented switch.
-    raise: Color32,
     /// Backing of thumbnails and the preview.
     #[allow(dead_code)]
     thumb: Color32,
@@ -88,7 +88,7 @@ impl Palette {
         use lg::Accent;
         // fill, hover, press, text on dark, text on light, soft on dark, soft on light
         let a: [u32; 7] = match look.accent {
-            Accent::Indigo => [0x4a5ee0, 0x3f51c9, 0x3546b0, 0x9aa7ff, 0x3546b0, 0x2f3558, 0xe3e7fd],
+            Accent::Indigo => [0x5b65ed, 0x707aff, 0x414cc3, 0xa6afff, 0x414cc3, 0x293257, 0xe3e7fd],
             Accent::Teal => [0x127a6e, 0x0f695f, 0x0c5850, 0x4fd1c1, 0x0c5850, 0x1f3f3b, 0xd9f0ec],
             Accent::Orange => [0xb9500a, 0xa04508, 0x883a07, 0xffa25e, 0x883a07, 0x4a3222, 0xfbe6d6],
         };
@@ -117,7 +117,6 @@ impl Palette {
                 btn: rgb(0xe3e5e8),
                 btn_hover: rgb(0xd7dadf),
                 btn_press: rgb(0xc8ccd2),
-                raise: rgb(0xffffff),
                 thumb: rgb(0xe3e5e8),
                 green: rgb(0x1a8f4c),
                 yellow: rgb(0xb77a00),
@@ -137,24 +136,23 @@ impl Palette {
                 accent_press: rgb(a[2]),
                 accent_text: rgb(a[3]),
                 accent_soft: rgb(a[5]),
-                bg: rgb(0x1e1f22),
-                bg2: rgb(0x1e1f22),
-                side: rgb(0x2b2d31),
-                border: rgb(0x3f4147),
-                card: rgb(0x313338),
-                card_hover: rgb(0x3a3c41),
-                field: rgb(0x1e1f22),
+                bg: rgb(0x1c2433),
+                bg2: rgb(0x1c2433),
+                side: rgb(0x131a28),
+                border: rgb(0x343e50),
+                card: rgb(0x242e40),
+                card_hover: rgb(0x2b364a),
+                field: rgb(0x161e2c),
                 text: rgb(0xf2f3f5),
-                muted: rgb(0xb5bac1),
-                faint: rgb(0x9ba1aa),
-                nav_hover: rgb(0x35373c),
-                nav_on: rgb(0x404249),
-                btn: rgb(0x404249),
-                btn_hover: rgb(0x4a4d54),
-                btn_press: rgb(0x55585f),
-                raise: rgb(0x4a4d54),
-                thumb: rgb(0x232428),
-                green: rgb(0x23a55a),
+                muted: rgb(0xb9c3d6),
+                faint: rgb(0x98a5bc),
+                nav_hover: rgb(0x202b40),
+                nav_on: rgb(0x374155),
+                btn: rgb(0x374155),
+                btn_hover: rgb(0x46536b),
+                btn_press: rgb(0x505c77),
+                thumb: rgb(0x18202e),
+                green: rgb(0x39c778),
                 yellow: rgb(0xf0b232),
                 red: rgb(0xcf3537),
                 red_hover: rgb(0xb82c2e),
@@ -295,7 +293,7 @@ fn apply_theme(ctx: &egui::Context, look: lg::Look, glass: bool) {
         s.visuals = if look.light { egui::Visuals::light() } else { egui::Visuals::dark() };
         let v = &mut s.visuals;
         v.panel_fill = pl.bg;
-        v.window_fill = if glass { rgb(if look.light { 0xffffff } else { 0x313338 }) } else { pl.card };
+        v.window_fill = if glass { rgb(if look.light { 0xffffff } else { 0x242e40 }) } else { pl.card };
         v.window_stroke = Stroke::new(1.0, pl.border);
         v.window_corner_radius = CornerRadius::same(12);
         v.menu_corner_radius = CornerRadius::same(8);
@@ -409,7 +407,7 @@ fn float_shadow() -> egui::epaint::Shadow {
 /// Frame of a floating card: card fill, 1 px border, radius 12, padding 16, a soft shadow.
 fn float_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(if pal().glass { rgb(if pal().light { 0xffffff } else { 0x313338 }) } else { c_card() })
+        .fill(if pal().glass { rgb(if pal().light { 0xffffff } else { 0x242e40 }) } else { c_card() })
         .stroke(Stroke::new(1.0, c_border()))
         .corner_radius(12)
         .shadow(float_shadow())
@@ -454,7 +452,7 @@ pub fn run() -> eframe::Result {
             crate::glass::apply(hwnd, !look.light, glass);
             let wake = cc.egui_ctx.clone();
             crate::tray::start(hwnd, move || wake.request_repaint());
-            Ok(Box::new(GuiApp::new(&cc.egui_ctx, look, glass, hwnd)))
+            Ok(Box::new(GuiApp::new(look, glass, hwnd)))
         }),
     )
 }
@@ -577,6 +575,8 @@ struct Session {
     preview_label: String,
     /// When the last "I'm looking" heartbeat went to the host.
     preview_beat: Option<Instant>,
+    viewer_muted: Option<bool>,
+    video_info: String,
     bad_code: Option<String>,
     error: Option<String>,
     ended: bool,
@@ -621,6 +621,8 @@ impl Session {
             preview_tex: None,
             preview_label: String::new(),
             preview_beat: None,
+            viewer_muted: None,
+            video_info: String::new(),
             bad_code: None,
             error: None,
             ended: false,
@@ -678,6 +680,10 @@ impl Session {
             } else if let Some(a) = l.strip_prefix("@CTLANS ") {
                 // «Разрешить» / «Отклонить» pressed on the banner over the streamed screen.
                 self.banner_answer = Some(a.trim() == "allow");
+            } else if let Some(m) = l.strip_prefix("@MUTED ") {
+                self.viewer_muted = Some(m == "1");
+            } else if let Some(info) = l.strip_prefix("@STREAMINFO ") {
+                self.video_info = info.to_owned();
             } else if let Some(p) = l.strip_prefix("@PREVIEW ") {
                 self.preview_raw = Some(p.to_string()); // only the newest picture matters
             } else if let Some(t) = l.strip_prefix("@PVLABEL ") {
@@ -737,7 +743,7 @@ fn save_show_preview(on: bool) {
 }
 
 /// The frame rates offered; anything else in the settings file falls back to 60.
-const FPS_CHOICES: [u32; 3] = [30, 60, 144];
+const FPS_CHOICES: [u32; 4] = [30, 60, 120, 144];
 
 /// «Окно просмотра поверх всех окон» (gui.ini `viewer_on_top`, off by default).
 fn load_on_top() -> bool {
@@ -751,6 +757,11 @@ fn load_fps() -> u32 {
         .unwrap_or(60)
 }
 
+fn save_audio_prefs(prefs:audiosel::AudioPrefs){
+    crate::volume::write_setting("window_only",if prefs.window_only {"1"}else{"0"});
+    crate::volume::write_setting("exclude_voice",if prefs.exclude_voice {"1"}else{"0"});
+}
+
 fn save_fps(fps: u32) {
     crate::volume::write_setting("fps", &fps.to_string());
 }
@@ -759,6 +770,7 @@ fn save_fps(fps: u32) {
 fn fps_note(fps: u32) -> &'static str {
     match fps {
         30 => "Экономит интернет: для спокойной картинки — текст, презентации.",
+        120 => "Для 120 к/с нужны NVENC, источник и экран зрителя от 120 Гц. Для игры начните с «Авто».",
         144 => "Для игр. Чтобы было так же чётко, нужно примерно вдвое больше интернета на отдачу, \
                 а у зрителя — монитор 144 Гц (иначе лишние кадры он не увидит).",
         _ => "Подходит почти всему: фильмы, сериалы, большинство игр.",
@@ -951,12 +963,13 @@ struct ThumbStore {
     worker: Thumbs,
     tex: HashMap<Key, Thumb>,
     icons: HashMap<isize, Option<egui::TextureHandle>>,
+    filter: u32,
     last_list: Instant,
 }
 
 impl ThumbStore {
     fn new() -> ThumbStore {
-        ThumbStore { worker: Thumbs::new(), tex: HashMap::new(), icons: HashMap::new(), last_list: Instant::now() }
+        ThumbStore { filter: 0, worker: Thumbs::new(), tex: HashMap::new(), icons: HashMap::new(), last_list: Instant::now() }
     }
 
     /// Tells the worker what is on screen and uploads whatever it finished since the last frame.
@@ -1053,6 +1066,7 @@ struct GuiApp {
     asked_seen: bool,
     /// Settings tab: 0 quality of the stream, 1 look, 2 checks.
     settings_tab: u32,
+    watch_tab: u32,
     broadcast_target: Option<[u8; 16]>,
     manual_broadcast: bool,
     profile_draft: friends::Profile,
@@ -1075,7 +1089,7 @@ struct GuiApp {
     bitrate: u32,
     /// The streamer's ceiling for the stream's resolution (quality.rs: 0 auto, 720/1080/1440, 65535 as on the screen).
     max_height: u32,
-    /// Frames per second to stream: 30, 60 (the default) or 144. Remembered between runs.
+    /// Frames per second to stream: 30, 60 (the default), 120 or 144. Remembered between runs.
     fps: u32,
     audio: bool,
     /// "Звук только из этого окна" and "Не передавать звук Discord".
@@ -1100,7 +1114,6 @@ struct GuiApp {
     glass: bool,
     glass_ok: bool,
     hwnd: isize,
-    logo: egui::TextureHandle,
     /// Page transition: which view is on screen and since when.
     view_key: u32,
     view_since: Instant,
@@ -1167,6 +1180,8 @@ struct GuiApp {
     friend_rename_input: String,
     friend_rename_id: Option<[u8; 16]>,
     friend_show_my_code: bool,
+    friend_add_open: bool,
+    coast: Option<egui::TextureHandle>,
     friend_code_copied: Option<Instant>,
     /// Set just before «Смотреть» on a friend invite: the client gets `--media-key`.
     join_media_key: Option<[u8; 32]>,
@@ -1217,7 +1232,7 @@ fn open_link(url: &str) {
 }
 
 impl GuiApp {
-    fn new(ctx: &egui::Context, look: lg::Look, glass: bool, hwnd: isize) -> GuiApp {
+    fn new(look: lg::Look, glass: bool, hwnd: isize) -> GuiApp {
         let mons = capture::list_monitors().unwrap_or_default();
         let monitor = mons.iter().position(|m| m.primary).unwrap_or(0);
         let monitors = mons
@@ -1226,15 +1241,13 @@ impl GuiApp {
                 format!("{}×{} · {}{}", m.width, m.height, m.adapter, if m.primary { " · основной" } else { "" })
             })
             .collect();
-        let first_run = crate::volume::ini_get(&crate::volume::read_settings(), "welcome") != Some("1");
-        let logo = ctx.load_texture(
-            "logo",
-            egui::ColorImage::from_rgba_unmultiplied([crate::icon::SIZE as usize; 2], crate::icon::rgba()),
-            egui::TextureOptions::LINEAR,
-        );
+        let settings = crate::volume::read_settings();
+        let get = |key:&str| crate::volume::ini_get(&settings,key);
+        let first_run = get("welcome") != Some("1");
         GuiApp {
             page: if first_run { Page::Welcome } else { Page::Friends },
             settings_tab: 0,
+            watch_tab: 0,
             broadcast_target: None,
             manual_broadcast: false,
             profile_draft: Default::default(),
@@ -1251,14 +1264,17 @@ impl GuiApp {
             choice_label: "Весь экран".into(),
             windows: wincap::list_windows(),
             thumbs: ThumbStore::new(),
-            bitrate: 0,
+            bitrate: match get("bitrate") { Some("30")=>30,Some("60")=>60,_=>0 },
             max_height: crate::quality::sanitize(
                 crate::volume::ini_get(&crate::volume::read_settings(), "max_height").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
             ) as u32,
             fps: load_fps(),
-            audio: true,
-            audio_prefs: audiosel::AudioPrefs::default(),
-            fullscreen: true,
+            audio: get("send_audio") != Some("0"),
+            audio_prefs: audiosel::AudioPrefs {
+                window_only: get("window_only") != Some("0"),
+                exclude_voice: get("exclude_voice") != Some("0"),
+            },
+            fullscreen: get("viewer_fullscreen") != Some("0"),
             on_top: load_on_top(),
             wheel_zoom: crate::volume::ini_get(&crate::volume::read_settings(), "viewer_wheel").map(str::trim) != Some("volume"),
             tray: crate::volume::ini_get(&crate::volume::read_settings(), "tray").map(str::trim) != Some("0"),
@@ -1272,13 +1288,12 @@ impl GuiApp {
             glass,
             glass_ok: crate::glass::supported(),
             hwnd,
-            logo,
             view_key: 0,
             view_since: Instant::now(),
             pick_open_req: false,
             pick_scroll: false,
             pick_anchor: None,
-            easy: false,
+            easy: get("easy_code") == Some("1"),
             input: String::new(),
             clip_checked: false,
             copied_at: None,
@@ -1315,6 +1330,8 @@ impl GuiApp {
             friend_rename_input: String::new(),
             friend_rename_id: None,
             friend_show_my_code: false,
+            friend_add_open: false,
+            coast: None,
             friend_code_copied: None,
             join_media_key: None,
             friend_invite_wait: Vec::new(),
@@ -1553,9 +1570,10 @@ impl GuiApp {
         };
         match self.page {
             Page::Welcome => 1,
-            Page::Settings => 2,
+            Page::Settings => 60 + self.settings_tab,
             Page::About => 3,
             Page::Host => 10 + sub(&self.host),
+            Page::Join if self.join.is_none() => 20 + self.watch_tab * 4,
             Page::Join => 20 + sub(&self.join),
             Page::Test => 30 + self.test.is_some() as u32,
             Page::Pads => 40,
@@ -1711,6 +1729,12 @@ impl eframe::App for GuiApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _ = &frame;
+        self.paint_main(ui);
+    }
+}
+
+impl GuiApp {
+    fn paint_main(&mut self, ui: &mut egui::Ui) {
         let vid = self.view_id();
         if vid != self.view_key {
             self.view_key = vid;
@@ -1720,17 +1744,8 @@ impl eframe::App for GuiApp {
 
         let welcome = self.page == Page::Welcome;
         if !welcome {
-            egui::Panel::bottom("status")
-                .exact_size(28.0)
-                .show_separator_line(false)
-                .frame(egui::Frame::new().fill(c_side()).inner_margin(Margin::symmetric(16, 0)))
-                .show(ui, |ui| {
-                    let r = ui.max_rect();
-                    ui.painter().hline(r.x_range().expand(16.0), r.top() - 0.5, Stroke::new(1.0, c_border()));
-                    self.status_bar(ui);
-                });
             egui::Panel::left("side")
-                .exact_size(220.0)
+                .exact_size(242.0)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(c_side()).inner_margin(Margin { left: 12, right: 12, top: 16, bottom: 12 }))
@@ -1738,6 +1753,15 @@ impl eframe::App for GuiApp {
                     let r = ui.max_rect();
                     ui.painter().vline(r.right() + 12.0 - 0.5, ui.ctx().content_rect().y_range(), Stroke::new(1.0, c_border()));
                     self.sidebar(ui);
+                });
+            egui::Panel::bottom("status")
+                .exact_size(36.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(c_bg()).inner_margin(Margin::symmetric(16, 0)))
+                .show(ui, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().hline(r.x_range().expand(16.0), r.top() + 0.5, Stroke::new(1.0, c_border()));
+                    self.status_bar(ui);
                 });
         }
         if let Some(id) = self.viewed_profile {
@@ -1778,13 +1802,14 @@ impl eframe::App for GuiApp {
                     });
                 });
             }
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                // A column at most 800 px wide, 40 px from the sidebar and 32 px from the top.
+            egui::ScrollArea::vertical().id_salt(("page",vid)).auto_shrink(false).show(ui, |ui| {
                 let avail = ui.available_width();
-                let w = (avail - 2.0 * 40.0).clamp(280.0, 800.0);
-                let left = 40.0_f32.min(((avail - w) / 2.0).max(0.0));
+                let margin = (avail * 0.032).clamp(18.0, 36.0);
+                let limit = if self.page == Page::Friends { 1150.0 } else { 980.0 };
+                let w = (avail - 2.0 * margin).clamp(280.0, limit);
+                let left = ((avail - w) / 2.0).max(0.0);
                 let sp = ui.spacing().item_spacing;
-                ui.add_space(32.0);
+                ui.add_space(20.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(left);
@@ -1898,7 +1923,7 @@ impl GuiApp {
 /// One row of the sidebar: icon, label, a soft accent plate and a bar on the left when selected.
 /// A sidebar item. Always clickable: what is running keeps running while another tab is open.
 fn nav_item(ui: &mut egui::Ui, ico: Ico, label: &str, selected: bool, live: Option<Color32>, count: usize) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let t = hover_t(ui.ctx(), &resp);
     let st = ui.ctx().animate_bool_with_time(resp.id.with("nav"), selected, anim_secs(0.14));
@@ -1908,12 +1933,14 @@ fn nav_item(ui: &mut egui::Ui, ico: Ico, label: &str, selected: bool, live: Opti
         p.rect_filled(rect, 8.0, pl.nav_hover.gamma_multiply(t * (1.0 - st)));
     }
     if st > 0.0 {
-        p.rect_filled(rect, 8.0, pl.nav_on.gamma_multiply(st));
+        p.rect_filled(rect, 8.0, pl.nav_on.lerp_to_gamma(pl.accent_soft, 0.9).gamma_multiply(st));
+        let marker = egui::Rect::from_min_size(rect.min, Vec2::new(5.0, rect.height()));
+        p.rect_filled(marker, 3.0, pl.accent.gamma_multiply(st));
     }
-    let ink = c_muted().lerp_to_gamma(c_text(), t.max(st));
-    draw_ico(p, ico, egui::pos2(rect.left() + 19.0, rect.center().y), 18.0, ink);
-    let font = if selected { bold(14.0) } else { FontId::proportional(14.0) };
-    p.text(egui::pos2(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, label, font, ink);
+    let ink = c_muted().lerp_to_gamma(c_text(), 0.7 + 0.3 * t.max(st));
+    draw_ico(p, ico, egui::pos2(rect.left() + 29.0, rect.center().y), 24.0, if selected { pl.accent_text } else { ink });
+    let font = if selected { bold(16.0) } else { FontId::proportional(16.0) };
+    p.text(egui::pos2(rect.left() + 60.0, rect.center().y), Align2::LEFT_CENTER, label, font, ink);
     if count > 0 {
         // the red counter: something waits for an answer
         let c = egui::pos2(rect.right() - 19.0, rect.center().y);
@@ -1927,7 +1954,7 @@ fn nav_item(ui: &mut egui::Ui, ico: Ico, label: &str, selected: bool, live: Opti
 
 /// The small round button that flips the theme: a sun on the dark theme, a crescent on the light one.
 fn theme_button(ui: &mut egui::Ui) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if pal().light { "Тёмная тема" } else { "Светлая тема" });
     let t = hover_t(ui.ctx(), &resp);
     let pl = pal();
@@ -1956,10 +1983,10 @@ impl GuiApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.add_space(6.0);
-            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(28.0))).corner_radius(8));
-            ui.label(RichText::new("screenshare").font(bold(16.0)));
+            lounge::logo(ui);
+            ui.label(RichText::new("screenshare").font(bold(23.0)));
         });
-        ui.add_space(16.0);
+        ui.add_space(25.0);
         let test_live = self.test.as_ref().map(|(h, c, _, _)| {
             if h.error.is_some() || c.error.is_some() {
                 c_red()
@@ -1972,27 +1999,17 @@ impl GuiApp {
         let dot = |s: &Option<Session>| s.as_ref().filter(|s| s.active()).map(|s| if s.connected { c_green() } else { c_accent() });
         let host_live = dot(&self.host);
         let join_live = dot(&self.join);
-        let now_friends = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let n_friends = self.book.friends.len();
-        let friend_live = if self.book.friends.iter().any(|f| friends::is_online(self.friend_last_seen.get(&f.id).copied(), now_friends, n_friends)) {
-            Some(c_green())
-        } else {
-            None
-        };
-        if nav_item(ui, Ico::Friends, "Друзья", matches!(self.page, Page::Friends | Page::Profile), friend_live, 0) {
+        if nav_item(ui, Ico::Friends, "Друзья", matches!(self.page, Page::Friends | Page::Profile), None, 0) {
             self.page = Page::Friends;
         }
         // The red counter: someone asked us to start a show (answered on this tab).
         let asks = self.watch_requests.pending.len();
         if nav_item(ui, Ico::Monitor, "Транслировать", matches!(self.page, Page::Host | Page::Control), host_live, asks) && self.page != Page::Host {
-            if !self.host.as_ref().is_some_and(Session::active) { self.host = None; self.broadcast_target = None; self.manual_broadcast = false; }
-            self.windows = wincap::list_windows();
-            self.thumbs.last_list = Instant::now();
-            self.page = Page::Host;
+            self.open_host_picker();
         }
         // The red counter: invitations to watch that wait for an answer.
         let invites = self.friend_pending_invites.len();
-        if nav_item(ui, Ico::Eye, "Смотреть", self.page == Page::Join, join_live, invites) {
+        if nav_item(ui, Ico::Watch, "Смотреть", self.page == Page::Join, join_live, invites) {
             self.join_media_key = None;
             self.page = Page::Join;
         }
@@ -2007,20 +2024,22 @@ impl GuiApp {
             let me = self.book.profiles.get(&self.book.me.id).cloned().unwrap_or_default();
             let mut open = false;
             let mut flip = false;
-            egui::Frame::new().fill(c_field()).corner_radius(8).inner_margin(8).show(ui, |ui| {
+            egui::Frame::new().inner_margin(6).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    open |= crate::profileui::avatar(ui, &me, self.book.me.id, 36.0).clicked();
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let avatar = crate::profileui::avatar(ui, &me, self.book.me.id, 48.0);
+                    open |= avatar.clicked();
+                    let dot = avatar.rect.right_bottom() - Vec2::splat(6.0);
+                    ui.painter().circle_filled(dot, 8.0, c_side());
+                    ui.painter().circle_filled(dot, 5.5, c_green());
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.set_width((ui.available_width() - 40.0).max(40.0));
-                        open |= ui.add(egui::Label::new(RichText::new(&self.book.me.name).font(bold(14.0))).truncate().sense(Sense::click())).on_hover_text("Изменить профиль").clicked();
+                        open |= ui.add(egui::Label::new(RichText::new(&self.book.me.name).font(bold(16.0))).truncate().sense(Sense::click())).on_hover_text("Изменить профиль").clicked();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 16.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 4.0, c_green());
-                            ui.label(RichText::new("В сети").color(c_muted()).size(12.0));
+                            ui.label(RichText::new("В сети").color(c_muted()).size(13.0));
                         });
                     });
                     flip = theme_button(ui);
@@ -2032,7 +2051,9 @@ impl GuiApp {
                 let ctx = ui.ctx().clone();
                 self.set_look(&ctx, look);
             }
-            ui.add_space(4.0);
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
             if nav_item(ui, Ico::Info, "О программе", self.page == Page::About, None, 0) {
                 self.page = Page::About;
             }
@@ -2076,9 +2097,15 @@ impl GuiApp {
                         (None, format!("{who} · {}", step.label()))
                     }
                 },
-                None => (None, "Нет активных подключений".to_string()),
+                None => {
+                    let online = self.book.friends.iter().filter(|f| friends::is_online(
+                        self.friend_last_seen.get(&f.id).copied(), unix_now(), self.book.friends.len()
+                    )).count();
+                    (None, if online > 0 { format!("Друзей в сети · {online}") } else { "Готов к подключению".into() })
+                },
             };
-            lamp(ui, r.center(), 4.5, level, 1.0);
+            if live.is_some() { lamp(ui, r.center(), 4.5, level, 1.0); }
+            else { draw_ico(ui.painter(), Ico::Wifi, r.center(), 16.0, c_green()); }
             ui.add(egui::Label::new(RichText::new(text).color(c_muted()).size(12.0)).truncate());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(c_muted()).size(12.0));
@@ -2088,7 +2115,7 @@ impl GuiApp {
 }
 
 /// Height taken on the host page by everything except the picker's cards (head, card margins, settings line, button).
-const HOST_FIXED_H: f32 = 270.0;
+const HOST_FIXED_H: f32 = 428.0;
 
 /// The segmented switch: a recessed track with equal options, the chosen one raised. Options may carry a small
 /// second line. Returns the value that was clicked.
@@ -2105,15 +2132,16 @@ fn segmented(ui: &mut egui::Ui, items: &[(&str, &str, u32)], cur: u32) -> Option
     let mut out = None;
     for (i, (title, sub, v)) in items.iter().enumerate() {
         let rect = egui::Rect::from_min_size(egui::pos2(outer.left() + pad + w * i as f32, outer.top() + pad), Vec2::new(w, opt_h));
-        let resp = ui.interact(rect, ui.scope_id().with(("seg", outer.min.y as i32, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = ui.interact(rect, ui.scope_id().with(("seg", items[0].0, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let t = hover_t(ui.ctx(), &resp);
         let on = *v == cur;
         let st = ui.ctx().animate_bool_with_time(resp.id.with("seg"), on, anim_secs(0.12));
         let p = ui.painter();
         if st > 0.0 {
-            p.rect_filled(rect, 6.0, pl.raise.gamma_multiply(st));
+            p.rect_filled(rect, 7.0, pl.accent_soft.gamma_multiply(st));
+            p.rect_stroke(rect, 7, Stroke::new(1.3, pl.accent_text.gamma_multiply(st)), egui::StrokeKind::Inside);
         }
-        let fg = pl.muted.lerp_to_gamma(pl.text, st.max(t));
+        let fg = pl.muted.lerp_to_gamma(pl.text, t).lerp_to_gamma(pl.accent_text, st);
         let g1 = p.layout_no_wrap(title.to_string(), if on { bold(14.0) } else { FontId::proportional(14.0) }, fg);
         if two {
             let g2 = p.layout_no_wrap(sub.to_string(), FontId::proportional(12.0), pl.muted);
@@ -2349,7 +2377,7 @@ impl GuiApp {
                 for id in from {
                     self.friend_greet(id, None);
                 }
-                let next = friends::next_since(&self.friend_cursors.inbox, &lines).to_string();
+                let next = crate::ntfy::cursor_after(&raw).unwrap_or_else(|| friends::next_since(&self.friend_cursors.inbox, &lines).to_string());
                 if next != self.friend_cursors.inbox {
                     self.friend_cursors.inbox = next;
                     friends::save_cursors(&crate::ntfy::cursor_dir(), &self.friend_cursors);
@@ -2425,7 +2453,7 @@ impl GuiApp {
                         }
                     }
                 }
-                let new_since = friends::next_since(&since, &lines).to_string();
+                let new_since = crate::ntfy::cursor_after(&raw).unwrap_or_else(|| friends::next_since(&since, &lines).to_string());
                 if new_since != since && self.book.pair_topic(&id).is_some() {
                     self.friend_cursors.set_pair(id, &new_since);
                     friends::save_cursors(&crate::ntfy::cursor_dir(), &self.friend_cursors);
@@ -2531,157 +2559,79 @@ impl GuiApp {
         }
     }
 
-    fn friends_page(&mut self, ui: &mut egui::Ui) {
-        page_head(ui, Ico::Friends, "Друзья", "Добавляйте друзей один раз — потом просто приглашайте на трансляцию");
-
-        if let Some(e) = &self.friend_error { error_text(ui, e); }
-        if let Some(ok) = &self.friend_ok { ui.label(RichText::new(ok).color(c_green()).size(13.0)); }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.online_only, false, "Все");
-            ui.selectable_value(&mut self.online_only, true, "В сети");
-            ui.add(egui::TextEdit::singleline(&mut self.friend_search).hint_text("Поиск друзей").desired_width(ui.available_width()));
-        });
-        ui.add_space(10.0);
-        if self.book.friends.is_empty() {
-            section(ui, |ui| {
-                ui.label(RichText::new("Пока никого нет").font(bold(16.0)));
-                ui.label(
-                    RichText::new("Добавьте друга по коду — или подождите, если свой код уже отправили ему.")
-                        .color(c_muted())
-                        .size(13.0),
-                );
-            });
-        } else {
-            let now = unix_now();
-            let n = self.book.friends.len();
-            let mut rows: Vec<([u8; 16], String, bool)> = self
-                .book
-                .friends
-                .iter()
-                .map(|f| {
-                    let online = friends::is_online(self.friend_last_seen.get(&f.id).copied(), now, n);
-                    (f.id, f.name.clone(), online)
-                })
-                .collect();
-            rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-            let query = self.friend_search.trim().to_lowercase();
-            rows.retain(|(_, name, online)| (!self.online_only || *online) && name.to_lowercase().contains(&query));
-            let mut to_remove: Option<[u8; 16]> = None;
-            let mut to_invite: Option<[u8; 16]> = None;
-            section(ui, |ui| {
-                ui.label(RichText::new(format!("Друзья ({})", rows.len())).font(bold(16.0)));
-                ui.add_space(4.0);
-                if rows.is_empty() { ui.label(RichText::new("Никого не найдено").color(c_muted())); }
-                for (id, name, online) in &rows {
-                    let profile = self.book.profiles.get(id).cloned().unwrap_or_default();
-                    egui::Frame::new().fill(c_field()).corner_radius(10).inner_margin(12).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            if crate::profileui::avatar(ui, &profile, id, 44.0).clicked() { self.viewed_profile = Some(*id); }
-                            ui.vertical(|ui| {
-                                ui.set_max_width((ui.available_width() - 170.0).max(100.0));
-                                ui.add(egui::Label::new(RichText::new(name).font(bold(15.0))).truncate()).on_hover_text(name);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(if *online { "● В сети" } else { "○ Не в сети" }).color(if *online { c_green() } else { c_muted() }).size(12.0));
-                                    if !profile.status.is_empty() { ui.add(egui::Label::new(RichText::new(&profile.status).color(c_muted()).size(12.0)).truncate()).on_hover_text(&profile.status); }
-                                });
-                            });
-                            if ui.button("Пригласить").on_hover_text("Пригласить посмотреть вашу трансляцию").clicked() { to_invite = Some(*id); }
-                            ui.menu_button("···", |ui| {
-                                if ui.button("Профиль").clicked() { self.viewed_profile = Some(*id); ui.close(); }
-                                if ui.button("Переименовать у себя").clicked() { self.friend_rename_id = Some(*id); self.friend_rename_input = name.clone(); ui.close(); }
-                                if ui.button("Убрать из друзей").clicked() { to_remove = Some(*id); ui.close(); }
-                            });
-                        });
-                    });
-                    ui.add_space(6.0);
-                }
-            });
-            if let Some(id) = to_remove {
-                self.book.remove(&id);
-                self.watch_sent.remove(&id);
-                self.watch_requests.pending.retain(|(fid, _, _)| *fid != id);
-                self.profile_sent.remove(&id);
-                if self.viewed_profile == Some(id) { self.viewed_profile = None; }
-                self.friend_last_seen.remove(&id);
-                self.friend_cursors.forget(&id);
-                friends::save_cursors(&crate::ntfy::cursor_dir(), &self.friend_cursors);
-                self.friend_rush_ids.remove(&id);
-                self.friend_poll_i = 0;
-                if self.friend_rename_id == Some(id) {
-                    self.friend_rename_id = None;
-                }
-                self.friend_pending_invites.retain(|(_, fid)| *fid != id);
-                if self.friend_answer.as_ref().is_some_and(|(fid, _)| *fid == id) {
-                    self.friend_answer = None;
-                }
-                friends::save_book(&friends::profile_dir(), &self.book);
-            }
-            if let Some(id) = to_invite {
-                let ctx = ui.ctx().clone();
-                self.invite_friend(&ctx, id);
-            }
+    fn remove_friend(&mut self, id: [u8; 16]) {
+        self.book.remove(&id);
+        self.watch_sent.remove(&id);
+        self.watch_requests.pending.retain(|(fid, _, _)| *fid != id);
+        self.profile_sent.remove(&id);
+        if self.viewed_profile == Some(id) { self.viewed_profile = None; }
+        self.friend_last_seen.remove(&id);
+        self.friend_cursors.forget(&id);
+        friends::save_cursors(&crate::ntfy::cursor_dir(), &self.friend_cursors);
+        self.friend_rush_ids.remove(&id);
+        self.friend_poll_i = 0;
+        if self.friend_rename_id == Some(id) {
+            self.friend_rename_id = None;
         }
+        self.friend_pending_invites.retain(|(_, fid)| *fid != id);
+        if self.friend_answer.as_ref().is_some_and(|(fid, _)| *fid == id) {
+            self.friend_answer = None;
+        }
+        friends::save_book(&friends::profile_dir(), &self.book);
+    }
 
-        {
-        section(ui, |ui| {
-            ui.label(RichText::new("Мой код друга").font(bold(16.0)));
-            ui.label(
-                RichText::new("Этот код можно отправить другу. Или попросите его код и вставьте ниже — достаточно одного из двух.")
-                    .color(c_muted())
-                    .size(13.0),
-            );
-            ui.add_space(6.0);
-            if ui
-                .add(
-                    egui::Button::new(if self.friend_show_my_code { "Скрыть код" } else { "Показать мой код" })
-                        .fill(c_card_hover())
-                        .corner_radius(8),
-                )
-                .clicked()
-            {
-                self.friend_show_my_code = !self.friend_show_my_code;
-            }
-            if self.friend_show_my_code {
-                ui.add_space(6.0);
-                let code = self.book.code();
-                code_box(ui, &code, &mut self.friend_code_copied);
-            }
-        });
-
-        section(ui, |ui| {
-            ui.label(RichText::new("Добавить друга").font(bold(16.0)));
-            ui.label(RichText::new("Попросите друга показать его код из вкладки «Друзья». Вставьте его сюда.").color(c_muted()).size(13.0));
-            ui.add_space(4.0);
-            let enter = code_input(ui, &mut self.friend_code_input, "Код друга...");
-            if big_button(ui, "Добавить друга", c_accent(), !self.friend_code_input.trim().is_empty()) || enter {
-                self.friend_error = None;
-                self.friend_ok = None;
-                let raw = self.friend_code_input.trim().to_string();
-                match self.book.add(&raw) {
-                    Ok(msg) => {
-                        if let Some((id, _)) = friends::parse_code(&raw) {
-                            self.friend_cursors.forget(&id);
-                            friends::save_cursors(&crate::ntfy::cursor_dir(), &self.friend_cursors);
-                            self.friend_last_seen.remove(&id);
+    fn friend_dialogs(&mut self, ui: &mut egui::Ui) {
+        if self.friend_show_my_code {
+            let mut open = true;
+            egui::Window::new("Мой код друга").open(&mut open).collapsible(false).resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+                ui.set_width(430.0);
+                ui.label("Отправьте этот код другу, чтобы он добавил вас в свой список.");
+                code_box(ui, &self.book.code(), &mut self.friend_code_copied);
+            });
+            self.friend_show_my_code = open;
+        }
+        if self.friend_add_open {
+            let mut open = true;
+            egui::Window::new("Добавить друга").open(&mut open).collapsible(false).resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+                ui.set_width(430.0);
+                ui.label("Вставьте код из раздела «Мой код» у друга.");
+                if let Some(e) = &self.friend_error { error_text(ui, e); }
+                let enter = code_input(ui, &mut self.friend_code_input, "Код друга...");
+                if big_button(ui, "Добавить друга", c_accent(), !self.friend_code_input.trim().is_empty()) || enter {
+                    self.friend_error = None;
+                    self.friend_ok = None;
+                    let raw = self.friend_code_input.trim().to_string();
+                    match self.book.add(&raw) {
+                        Ok(msg) => {
+                            if let Some((id, _)) = friends::parse_code(&raw) {
+                                self.friend_cursors.forget(&id);
+                                friends::save_cursors(&crate::ntfy::cursor_dir(), &self.friend_cursors);
+                                self.friend_last_seen.remove(&id);
+                            }
+                            self.friend_poll_i = 0;
+                            friends::save_book(&friends::profile_dir(), &self.book);
+                            self.friend_ok = Some("Друг добавлен. Когда он запустит программу, появится в списке.".into());
+                            self.friend_code_input.clear();
+                            self.friend_add_open = false;
+                            self.friend_search.clear();
+                            self.online_only = false;
+                            if let Some((id, _)) = friends::parse_code(&raw) {
+                                self.friend_greet(id, Some(msg));
+                            }
                         }
-                        self.friend_poll_i = 0;
-                        friends::save_book(&friends::profile_dir(), &self.book);
-                        self.friend_ok = Some("Друг добавлен. Когда он запустит программу, появится в списке.".into());
-                        self.friend_code_input.clear();
-                        if let Some((id, _)) = friends::parse_code(&raw) {
-                            self.friend_greet(id, Some(msg));
-                        }
+                        Err(e) => self.friend_error = Some(friends::add_error_text(e).into()),
                     }
-                    Err(e) => self.friend_error = Some(friends::add_error_text(e).into()),
                 }
-            }
-        });
-
+            });
+            self.friend_add_open &= open;
         }
         if let Some(id) = self.friend_rename_id {
-            section(ui, |ui| {
-                ui.label(RichText::new("Переименовать друга").font(bold(15.0)));
+            let mut open = true;
+            egui::Window::new("Переименовать друга").open(&mut open).collapsible(false).resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+                ui.set_width(350.0);
                 ui.add(egui::TextEdit::singleline(&mut self.friend_rename_input).desired_width(ui.available_width()));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -2695,6 +2645,7 @@ impl GuiApp {
                     }
                 });
             });
+            if !open { self.friend_rename_id = None; }
         }
     }
 
@@ -2770,6 +2721,7 @@ impl GuiApp {
         let fname = self.book.friends.iter().find(|f| f.id == from_id).map(|f| f.name.clone()).unwrap_or_else(|| "Друг".into());
         let busy = self.host.as_ref().is_some_and(Session::active)
             || self.join.as_ref().is_some_and(Session::active) || self.test.is_some();
+        if self.page == Page::Friends && !busy { return; }
         let mut watch = false;
         let mut decline = false;
         float_frame()
@@ -2801,11 +2753,15 @@ impl GuiApp {
             let ctx = ui.ctx().clone();
             self.accept_invite(&ctx, inv, from_id);
         } else if decline {
-            if let Some(msg) = self.book.decline(&from_id, &inv.nonce) {
-                self.spawn_friend_post(msg.topic, msg.body, "Приглашение отклонено.".into());
-            }
-            self.friend_pending_invites.retain(|(i, fid)| !(i.nonce == inv.nonce && *fid == from_id));
+            self.decline_invite(&inv, from_id);
         }
+    }
+
+    fn decline_invite(&mut self, inv: &friends::Invite, from_id: [u8; 16]) {
+        if let Some(msg) = self.book.decline(&from_id, &inv.nonce) {
+            self.spawn_friend_post(msg.topic, msg.body, "Приглашение отклонено.".into());
+        }
+        self.friend_pending_invites.retain(|(i, fid)| !(i.nonce == inv.nonce && *fid == from_id));
     }
 
     /// «Смотреть» on an invitation, pressed or implied (we had asked for this stream ourselves).
@@ -2960,6 +2916,7 @@ impl GuiApp {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ico {
+    Copy, Add, Watch, Search, Speaker(bool),
     Monitor,
     Eye,
     Play,
@@ -2983,6 +2940,35 @@ fn draw_ico(p: &egui::Painter, ico: Ico, c: egui::Pos2, size: f32, col: Color32)
     let pt = |x: f32, y: f32| pos2(c.x + x * s, c.y + y * s);
     let line = |pts: Vec<egui::Pos2>| Shape::line(pts, st);
     match ico {
+        Ico::Watch => {
+            p.rect_stroke(Rect::from_min_max(pt(-1.0,-0.77),pt(1.0,0.77)), 4, st, egui::StrokeKind::Inside);
+            p.add(line(vec![pt(-0.18,-0.3),pt(0.35,0.0),pt(-0.18,0.3),pt(-0.18,-0.3)]));
+        }
+        Ico::Copy => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.52,-0.43),pt(0.86,0.99)), 2, st, egui::StrokeKind::Inside);
+            p.add(line(vec![pt(-0.82,0.45),pt(-0.91,0.34),pt(-0.91,-0.84),pt(0.31,-0.84),pt(0.43,-0.72)]));
+        }
+        Ico::Search => {
+            p.circle_stroke(pt(-0.18,-0.18), s*0.7, st);
+            p.line_segment([pt(0.34,0.34),pt(0.91,0.91)], st);
+        }
+        Ico::Add => {
+            p.circle_stroke(pt(-0.24,-0.48), s*0.38, st);
+            p.add(line(vec![pt(-0.96,0.85),pt(-0.91,0.52),pt(-0.63,0.31),pt(-0.24,0.24),pt(0.16,0.31),pt(0.43,0.52),pt(0.48,0.85),pt(-0.96,0.85)]));
+            p.line_segment([pt(0.44,-0.21),pt(1.04,-0.21)],st);
+            p.line_segment([pt(0.74,-0.51),pt(0.74,0.09)],st);
+        }
+        Ico::Speaker(mute) => {
+            p.add(line(vec![pt(-0.95,-0.35),pt(-0.6,-0.35),pt(-0.07,-0.9),pt(-0.07,0.9),pt(-0.6,0.35),pt(-0.95,0.35),pt(-0.95,-0.35)]));
+            if mute {
+                p.line_segment([pt(0.33,0.3),pt(0.94,-0.3)],st);
+                p.line_segment([pt(0.33,-0.3),pt(0.94,0.3)],st);
+            } else {
+                for k in [0.43,0.9] {
+                    p.add(line(vec![pt(k-0.2,-k*0.75),pt(k,0.0),pt(k-0.2,k*0.75)]));
+                }
+            }
+        }
         Ico::Monitor => {
             p.rect_stroke(Rect::from_min_max(pt(-1.0, -0.8), pt(1.0, 0.45)), 3.0, st, egui::StrokeKind::Inside);
             p.add(line(vec![pt(0.0, 0.45), pt(0.0, 0.85)]));
@@ -3053,12 +3039,11 @@ fn draw_ico(p: &egui::Painter, ico: Ico, c: egui::Pos2, size: f32, col: Color32)
             p.add(line(vec![pt(0.0, -0.1), pt(0.0, 0.5)]));
         }
         Ico::Friends => {
-            // Two people. `pt` is in icon units (−1..1), not pixels.
-            let off = 0.38;
-            p.circle_filled(pt(-off, -0.32), s * 0.20, col);
-            p.circle_filled(pt(off, -0.32), s * 0.20, col);
-            p.add(line(vec![pt(-off - 0.40, 0.62), pt(-off, 0.0), pt(-off + 0.40, 0.62)]));
-            p.add(line(vec![pt(off - 0.40, 0.62), pt(off, 0.0), pt(off + 0.40, 0.62)]));
+            p.circle_stroke(pt(-0.28, -0.43), s * 0.34, st);
+            p.circle_stroke(pt(0.61, -0.32), s * 0.24, st);
+            p.add(line(vec![pt(-0.99, 0.76), pt(-0.94, 0.47), pt(-0.71, 0.27),
+                pt(-0.28, 0.16), pt(0.10, 0.25), pt(0.36, 0.47), pt(0.42, 0.76), pt(-0.99, 0.76)]));
+            p.add(line(vec![pt(0.55, 0.25), pt(0.86, 0.4), pt(0.98, 0.73), pt(0.70, 0.73)]));
         }
         Ico::Wifi => {
             for (i, r) in [0.35f32, 0.7, 1.05].into_iter().enumerate() {
@@ -3123,16 +3108,20 @@ fn crumb(ui: &mut egui::Ui, label: &str) -> bool {
     r.clicked()
 }
 
-/// Header of a page: the title (24 / bold) and a one-line subtitle.
-fn page_head(ui: &mut egui::Ui, _ico: Ico, t: &str, sub: &str) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        ui.label(RichText::new(t).font(bold(24.0)));
-        if !sub.is_empty() {
-            ui.label(RichText::new(sub).color(c_muted()).size(14.0));
-        }
+/// Shared title and icon on secondary pages.
+fn page_head(ui: &mut egui::Ui, ico: Ico, t: &str, sub: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.;
+        let (r,_) = ui.allocate_exact_size(Vec2::splat(48.),Sense::hover());
+        ui.painter().rect_filled(r, 13, pal().accent_soft);
+        draw_ico(ui.painter(),ico,r.center(),25.,pal().accent_text);
+        ui.vertical(|ui|{
+            ui.spacing_mut().item_spacing.y = 2.;
+            ui.label(RichText::new(t).font(bold(29.)));
+            if !sub.is_empty() { ui.label(RichText::new(sub).color(c_muted()).size(14.)); }
+        });
     });
-    ui.add_space(10.0);
+    ui.add_space(6.);
 }
 
 /// A small upper-case label over a group of controls (12 / semibold, a little letter spacing).
@@ -3649,7 +3638,19 @@ fn source_picker(
         *windows = wincap::list_windows(); // new windows appear, closed ones go
         ts.last_list = Instant::now();
     }
-    let picks = build_picks(monitors, rects, primary, windows);
+    let mut picks = build_picks(monitors, rects, primary, windows);
+    ui.horizontal(|ui|{
+        ui.label(RichText::new("Источник").font(bold(17.)));
+        ui.add_space(10.);
+        for (value,label) in [(0,"Все"),(1,"Экраны"),(2,"Окна")] {
+            if chip(ui,label,ts.filter==value,None) {ts.filter=value;}
+        }
+        let current=picks.iter().find(|p|p.choice==selected).map_or("Источник недоступен",|p|p.title.as_str());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+            ui.add(egui::Label::new(RichText::new(current).color(pal().accent_text).font(bold(14.))).truncate()).on_hover_text(current);
+        });
+    });
+    picks.retain(|p| match ts.filter {1=>p.hwnd.is_none(),2=>p.hwnd.is_some(),_=>true});
     let targets: Vec<Target> = picks
         .iter()
         .filter_map(|p| match (p.key, p.hwnd) {
@@ -3660,20 +3661,22 @@ fn source_picker(
     let keys: Vec<Key> = picks.iter().map(|p| p.key).collect();
     ts.sync(ui.ctx(), targets, &keys);
 
-    let gap = ui.spacing().item_spacing.x;
+    if picks.is_empty() { ui.label(RichText::new("Нет открытых окон").color(c_muted())); return None; }
+    let gap = 14.;
     let mut clicked = None;
-    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
-        // As many columns as fit (at least 2, at most 4), cards at least 190 px wide. The margin leaves room for
-        // the hover glow, which the scroll area would otherwise cut off.
-        let avail = ui.available_width() - 20.0;
-        ui.add_space(4.0);
-        let cols = (((avail + gap) / (190.0 + gap)).floor() as usize).clamp(2, 4);
-        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    egui::ScrollArea::vertical().id_salt(("source",ts.filter)).max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+        let avail = ui.available_width() - 18.0;
+        ui.add_space(3.0);
+        ui.spacing_mut().item_spacing.x = gap;
+        let cols = if picks.len() <= 2 || avail < 790. {2} else {3};
+        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor()
+            .min(16. + (max_height - 66.).max(105.) * 16. / 9.);
+        let card_w = if picks.len()==1 {avail - 6.} else {card_w};
         for row in picks.chunks(cols) {
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
                 for p in row {
-                    if pick_card(ui, ts, p, card_w, p.choice == selected) {
+                    if pick_card(ui, ts, p, card_w, max_height, p.choice == selected) {
                         clicked = Some(p.choice);
                     }
                 }
@@ -3683,9 +3686,9 @@ fn source_picker(
     clicked
 }
 
-fn pick_card(ui: &mut egui::Ui, ts: &ThumbStore, p: &Pick, w: f32, selected: bool) -> bool {
+fn pick_card(ui: &mut egui::Ui, ts: &ThumbStore, p: &Pick, w: f32, max_height: f32, selected: bool) -> bool {
     let pad = 8.0;
-    let th_h = ((w - 2.0 * pad) * 9.0 / 16.0).round();
+    let th_h = ((w - 2.0 * pad) * 9.0 / 16.0).round().min((max_height-66.).max(105.));
     let h = th_h + pad * 2.0 + 40.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&p.title);
@@ -3698,7 +3701,7 @@ fn pick_card(ui: &mut egui::Ui, ts: &ThumbStore, p: &Pick, w: f32, selected: boo
     let fill = base.lerp_to_gamma(if pal().light { c_tile2() } else { c_card_hover() }, ht).lerp_to_gamma(sel_fill, st);
     glow(paint, rect, 14, c_accent(), (0.10 + 0.22 * ht) * (1.0 - st) + 0.30 * st, 18, 3);
     paint.rect_filled(rect, 14.0, fill);
-    let edge = c_border().lerp_to_gamma(c_accent(), (0.55 * ht).max(st));
+    let edge = c_border().lerp_to_gamma(pal().accent_text, (0.55 * ht).max(st));
     paint.rect_stroke(rect, 14.0, Stroke::new(1.0 + st, edge), egui::StrokeKind::Inside);
     let th = egui::Rect::from_min_size(rect.min + Vec2::splat(pad), Vec2::new(w - 2.0 * pad, th_h));
     paint.rect_filled(th, 9.0, if pal().light { c_tile2() } else { Color32::from_black_alpha(90) });
@@ -3768,7 +3771,7 @@ fn pick_card(ui: &mut egui::Ui, ts: &ThumbStore, p: &Pick, w: f32, selected: boo
         job.wrap = egui::text::TextWrapping::truncate_at_width(maxw);
         ui.painter().layout_job(job)
     };
-    let g1 = line(&p.title, FontId::proportional(13.5), c_text());
+    let g1 = line(&p.title, bold(14.0), c_text());
     let g2 = line(&sub, FontId::proportional(11.5), c_muted());
     let total = g1.size().y + g2.size().y + 1.0;
     let y0 = y - total / 2.0;
@@ -3792,7 +3795,7 @@ impl GuiApp {
     fn quality_card(&mut self, ui: &mut egui::Ui) {
         section_pad(ui, 14, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Качество").font(bold(15.0)));
+                ui.label(RichText::new("Битрейт").font(bold(16.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let t = match self.bitrate {
                         0 => "Авто · 8–35 Мбит/с по разрешению",
@@ -3805,6 +3808,7 @@ impl GuiApp {
             let items = [("Авто", "по разрешению", 0), ("Стандарт", "30 Мбит/с", 30), ("Высокое качество", "60 Мбит/с", 60)];
             if let Some(v) = segmented(ui, &items, self.bitrate) {
                 self.bitrate = v;
+                crate::volume::write_setting("bitrate",&v.to_string());
             }
             ui.label(
                 RichText::new(if self.bitrate == 0 {
@@ -3815,11 +3819,12 @@ impl GuiApp {
                 .color(c_muted())
                 .size(12.5),
             );
-            ui.add_space(8.0);
+        });
+        section_pad(ui,14,|ui|{
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Разрешение").font(bold(15.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("потолок; зритель может выбрать меньше").color(c_muted()).size(13.0));
+                    ui.label(RichText::new("Зритель может выбрать ниже").color(c_muted()).size(13.0));
                 });
             });
             let n = crate::quality::NATIVE as u32;
@@ -3830,6 +3835,7 @@ impl GuiApp {
             }
             ui.label(
                 RichText::new(match self.max_height {
+                    0 if self.fps >= 120 => "Когда у обоих стоит «Авто», до 1080p. При перегрузке кодировщика временно включится 720p.",
                     0 => "Картинка уменьшается под окно зрителя, но не больше 1440p. На экране 4K это сильно разгружает видеокарту.",
                     v if v == n => "Без уменьшения. На экране 4K рядом с игрой видеокарта может не успевать — тогда трансляция тормозит.",
                     _ => "Экран больше этого размера уменьшается перед отправкой. Меньше — легче для видеокарты и интернета.",
@@ -3837,14 +3843,14 @@ impl GuiApp {
                 .color(c_muted())
                 .size(12.5),
             );
-            ui.add_space(8.0);
+            ui.separator();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Плавность").font(bold(15.0)));
+                ui.label(RichText::new("Частота кадров").font(bold(15.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("до {} кадров/с", self.fps)).color(c_muted()).size(13.0));
                 });
             });
-            let items = [("30 к/с", "экономно", 30), ("60 к/с", "фильмы и игры", 60), ("144 к/с", "для игр", 144)];
+            let items = [("30 к/с", "экономно", 30), ("60 к/с", "фильмы и игры", 60), ("120 к/с", "плавно", 120), ("144 к/с", "для игр", 144)];
             if let Some(v) = segmented(ui, &items, self.fps) {
                 self.fps = v;
                 save_fps(v);
@@ -3872,99 +3878,79 @@ impl GuiApp {
         }
         if matches!(self.choice, Choice::Window(_)) {
             ui.label(
-                RichText::new("Зрители увидят только это окно. Если окно закроется — будет транслироваться весь экран.").color(c_muted()).size(13.0),
+                RichText::new("Если окно закроется, зритель увидит весь экран. Остановите показ перед закрытием.").color(c_yellow()).size(13.0),
             );
         }
     }
 
-    /// "Дополнительно": quality, audio, the short-code option. Defaults need no touching.
-    fn advanced(&mut self, ui: &mut egui::Ui, with_quality: bool, with_audio: bool, with_easy: bool) {
-        if with_quality {
-        ui.label(RichText::new("Качество").font(bold(15.0)));
-        ui.horizontal_wrapped(|ui| {
-            for (name, v) in [("Авто", 0), ("Стандарт · 30 Мбит/с", 30), ("Высокое качество · 60 Мбит/с", 60)] {
-                let on = self.bitrate == v;
-                if chip(ui, name, on, None) {
-                    self.bitrate = v;
-                }
-            }
-        });
-        ui.label(
-            RichText::new(
-                "«Авто» в начале сама подбирает скорость: стартует с 20 Мбит/с и поднимает до 60, пока нет потерь. \
-                 «Стандарт» и «Высокое» — потолок: если интернет не успевает, программа сама снижает качество, а потом возвращает.",
-            )
-            .color(c_muted())
-            .size(13.0),
-        );
-        ui.add_space(6.0);
-        ui.label(RichText::new("Плавность").font(bold(15.0)));
-        ui.horizontal_wrapped(|ui| {
-            for v in FPS_CHOICES {
-                if chip(ui, &format!("{v} кадров/с"), self.fps == v, None) {
-                    self.fps = v;
-                    save_fps(v);
-                }
-            }
-        });
-        ui.label(RichText::new(fps_note(self.fps)).color(c_muted()).size(13.0));
-        }
-        if with_audio {
-            ui.add_space(6.0);
+    fn sound_settings(&mut self, ui: &mut egui::Ui) {
+        section(ui, |ui| {
             ui.label(RichText::new("Звук").font(bold(15.0)));
-            switch(ui, &mut self.audio, "Передавать звук компьютера");
+            if self.host.as_ref().is_some_and(Session::active) { ui.label(RichText::new("Передача звука включается или выключается при следующем запуске трансляции.").color(c_muted()).size(13.)); }
+            if switch(ui, &mut self.audio, "Передавать звук компьютера").changed() {
+                crate::volume::write_setting("send_audio", if self.audio {"1"}else{"0"});
+            }
+            let before=self.audio_prefs;
             if self.audio {
                 if matches!(self.choice, Choice::Window(_)) {
                     switch(ui, &mut self.audio_prefs.window_only, "Звук только из этого окна");
                 }
                 switch(ui, &mut self.audio_prefs.exclude_voice, "Не передавать звук Discord").on_hover_text("Иначе зритель услышит себя с эхом");
             }
-        }
-        if with_easy {
-            ui.add_space(6.0);
+            if before != self.audio_prefs {
+                save_audio_prefs(self.audio_prefs);
+                if let Some(s)=self.host.as_mut().filter(|s|s.active()){s.proc.send(&self.audio_prefs.line());}
+            }
+        });
+        section(ui, |ui| {
             ui.label(RichText::new("Подключение").font(bold(15.0)));
-            switch(ui, &mut self.easy, "Простое подключение (beta): один короткий код вместо двух длинных");
+            if switch(ui, &mut self.easy, "Использовать короткий код подключения").changed(){
+                crate::volume::write_setting("easy_code", if self.easy {"1"}else{"0"});
+            }
             if self.easy {
                 ui.label(
-                    RichText::new("Коды обмениваются через публичный сервер ntfy-me.com в зашифрованном виде. Обычные коды тоже останутся — на случай, если не сработает.")
+                    RichText::new("Коды обмениваются через публичные серверы ntfy в зашифрованном виде. Обычные коды тоже останутся — на случай, если не сработает.")
                         .color(c_muted())
                         .size(12.5),
                 );
             }
-        }
+        });
     }
 
-    /// One quiet line under «Начать трансляцию»: what quality is set, and a way to the settings. True: clicked.
     fn settings_line(&self, ui: &mut egui::Ui) -> bool {
-        let q = match self.bitrate {
-            0 => "Авто".to_string(),
-            v => format!("{v} Мбит/с"),
-        };
-        let snd = if self.audio { "со звуком" } else { "без звука" };
-        ui.add_space(4.0);
-        ui.vertical_centered(|ui| {
-            ui.add(egui::Button::new(RichText::new(format!("Качество: {q} · до {} к/с · {snd} — изменить в настройках", self.fps)).color(c_muted()).size(13.0)).frame(false))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-        })
-        .inner
+        let q = match self.bitrate { 0 => "Авто".into(), v => format!("{v} Мбит/с") };
+        let snd = if self.audio { "Со звуком" } else { "Без звука" };
+        let resolution = crate::quality::label(self.max_height as u16);
+        ui.horizontal(|ui|{
+            let (r,_) = ui.allocate_exact_size(Vec2::splat(24.),Sense::hover());
+            draw_ico(ui.painter(),Ico::Gear,r.center(),18.,c_muted());
+            ui.label(RichText::new(format!("Разрешение {resolution}   ·   {} к/с   ·   Битрейт {q}   ·   {snd}",self.fps)).color(c_muted()).size(14.));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                ui.button(RichText::new("Настроить").color(pal().accent_text).font(bold(14.))).clicked()
+            }).inner
+        }).inner
     }
 
-    /// "Настройки": three tabs in a row: quality of the stream, the look, checks.
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
-        page_head(ui, Ico::Gear, "Настройки", "Качество трансляции, оформление и проверка");
-        let tabs = [("Качество трансляции", "скорость, плавность, звук", 0), ("Оформление", "тема и цвет", 1), ("Проверка", "этот ПК и геймпад", 2)];
-        if let Some(v) = segmented(ui, &tabs, self.settings_tab) {
-            self.settings_tab = v;
-        }
-        ui.add_space(4.0);
+    fn settings_page(&mut self,ui:&mut egui::Ui){
+        page_head(ui,Ico::Gear,"Настройки","");
+        let tabs=[(Ico::Monitor,"Трансляция"),(Ico::Watch,"Просмотр"),(Ico::Window,"Оформление"),(Ico::Pad,"Проверка")];
+        if let Some(tab)=studio::tabs(ui,"settings",&tabs,self.settings_tab){ self.settings_tab=tab; }
+        ui.add_space(6.);
         match self.settings_tab {
-            0 => {
+            0=>{
                 self.quality_card(ui);
-                section(ui, |ui| self.advanced(ui, false, true, true));
+                self.sound_settings(ui);
             }
-            1 => section(ui, |ui| self.look_settings(ui)),
-            _ => self.check_settings(ui),
+            1=>{
+                studio::modes(ui,&mut self.game);
+                ui.add_space(6.);
+                section(ui,|ui|{
+                    if switch(ui,&mut self.show_preview,"Показывать превью трансляции в главном окне").changed(){save_show_preview(self.show_preview);}
+                    self.viewer_options(ui);
+                });
+            }
+            2=>section(ui,|ui|self.look_settings(ui)),
+            _=>self.check_settings(ui),
         }
     }
 
@@ -4067,7 +4053,7 @@ impl GuiApp {
             ui.add(egui::Label::new(
                 RichText::new(
                     "Видео и звук идут по прямому соединению между транслирующим и зрителем, без промежуточных серверов. \
-                     Приглашения, запросы трансляции, профили и статусы друзей передаются в зашифрованном виде через бесплатный публичный сервер ntfy-me.com. Сервер видит IP-адреса и время запросов. Для друзей нужна одинаковая новая версия приложения.",
+                     Приглашения, запросы трансляции, профили и статусы друзей передаются в зашифрованном виде через бесплатные публичные серверы ntfy (ntfy.sh и ещё три — если провайдер закрыл один, работают остальные). Серверы видят IP-адреса и время запросов. Для друзей нужна одинаковая новая версия приложения.",
                 )
                 .color(c_muted())
                 .size(13.5),
@@ -4127,15 +4113,9 @@ impl GuiApp {
     /// "Оформление": theme, accent, animations, sounds, glass. Saved to gui.ini at once.
     fn look_settings(&mut self, ui: &mut egui::Ui) {
         let mut look = self.look;
-        ui.label(RichText::new("Оформление").font(bold(16.0)));
-        ui.horizontal_wrapped(|ui| {
-            ui.add_sized([44.0, 34.0], egui::Label::new(RichText::new("Тема").color(c_muted())));
-            for t in lg::Theme::ALL {
-                if chip(ui, t.label(), look.theme() == t, None) {
-                    look = look.with_theme(t);
-                }
-            }
-        });
+        ui.label(RichText::new("Тема").font(bold(17.)));
+        studio::theme_tiles(ui,&mut look);
+        ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
             ui.add_sized([44.0, 34.0], egui::Label::new(RichText::new("Цвет").color(c_muted())));
             for a in lg::Accent::ALL {
@@ -4145,6 +4125,7 @@ impl GuiApp {
                 }
             }
         });
+        ui.separator();
         if switch(ui, &mut self.tray, "Крестик сворачивает окно в трей (значок рядом с часами)")
             .on_hover_text("Программа продолжает работать, а на панели задач остаётся только окно просмотра. Открыть — клик по значку, выйти — правый клик по нему → «Выход».")
             .changed()
@@ -4155,10 +4136,9 @@ impl GuiApp {
         switch(ui, &mut look.sounds, "Звуковые сигналы: подключение, отключение, ошибка").on_hover_text(
             "Тихие короткие звуки. Пока идёт трансляция, они молчат (звук компьютера уходит в трансляцию) — отключение и ошибки звучат уже после остановки.",
         );
-        let r = ui.add_enabled(self.glass_ok, egui::Checkbox::new(
-                &mut look.glass,
-                if self.glass_ok { "Стекло Windows 11 (после перезапуска)" } else { "Стекло — только Windows 11" },
-            ));
+        let r = ui.add_enabled_ui(self.glass_ok,|ui| {
+            switch(ui,&mut look.glass, if self.glass_ok { "Стекло Windows 11 после перезапуска" } else { "Стекло доступно в Windows 11" })
+        }).inner;
         if !self.glass_ok {
             r.on_disabled_hover_text("Нужна Windows 11 (сборка 22621 и новее). Здесь окно остаётся плоским.");
         }
@@ -4172,7 +4152,7 @@ impl GuiApp {
     fn welcome(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(64.0))));
+            lounge::logo(ui);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new("Добро пожаловать").font(bold(28.0)));
@@ -4181,9 +4161,9 @@ impl GuiApp {
         });
         ui.add_space(14.0);
         let tips = [
-            (Ico::Monitor, "Транслируйте экран", "Нажмите «Транслировать экран», выберите окно или весь экран и передайте зрителю код."),
-            (Ico::Eye, "Смотрите трансляцию", "Зрителю нужно нажать «Смотреть» и вставить ваш код. Видео и звук идут напрямую, без серверов."),
-            (Ico::Wifi, "Следите за лампочкой", "Зелёная — всё хорошо, жёлтая — сеть слабая, красная — картинка будет терять качество. В окне просмотра: F11 — полный экран, колесо мыши — громкость."),
+            (Ico::Monitor, "Транслируйте экран", "Выберите «Транслировать», укажите окно или экран и пригласите друга."),
+            (Ico::Eye, "Смотрите трансляцию", "Примите приглашение на странице «Друзья» или введите код в разделе «Смотреть»."),
+            (Ico::Wifi, "Следите за лампочкой", "Зелёный индикатор означает хорошую связь. Жёлтый или красный предупреждает о возможных задержках."),
         ];
         for (ico, head, text) in tips {
             section(ui, |ui| {
@@ -4202,9 +4182,7 @@ impl GuiApp {
         ui.add_space(10.0);
         if big_button(ui, "Поехали", c_accent(), true) {
             crate::volume::write_setting("welcome", "1");
-            self.windows = wincap::list_windows();
-            self.thumbs.last_list = Instant::now();
-            self.page = Page::Host;
+            self.page = Page::Friends;
         }
     }
 
@@ -4273,85 +4251,6 @@ impl GuiApp {
     }
 
     /// "Кому": a friend from the list (invited without codes) or anyone, by a code.
-    fn recipients_card(&mut self, ui: &mut egui::Ui) {
-        if self.book.friends.len() == 1 && self.broadcast_target.is_none() && !self.manual_broadcast {
-            self.broadcast_target = Some(self.book.friends[0].id);
-        }
-        section(ui, |ui| {
-            ui.label(RichText::new("Кому").font(bold(16.0)));
-            let items = [("Другу", "", 0), ("По коду", "", 1)];
-            if let Some(v) = segmented(ui, &items, self.manual_broadcast as u32) {
-                self.manual_broadcast = v == 1;
-                if self.manual_broadcast {
-                    self.broadcast_target = None;
-                }
-                self.start_error = None;
-            }
-            if self.manual_broadcast {
-                ui.label(
-                    RichText::new("После запуска появится код — передайте его зрителю, он введёт его во вкладке «Смотреть».")
-                        .color(c_muted())
-                        .size(13.0),
-                );
-                return;
-            }
-            if self.book.friends.is_empty() {
-                ui.label(RichText::new("Друзей пока нет. Добавьте друга — или выберите «По коду».").color(c_muted()).size(13.0));
-                if ui.button("К друзьям").clicked() {
-                    self.page = Page::Friends;
-                }
-                return;
-            }
-            if self.book.friends.len() > 5 {
-                ui.add(egui::TextEdit::singleline(&mut self.friend_search).hint_text("Найти друга").desired_width(f32::INFINITY));
-            }
-            let now = unix_now();
-            let n = self.book.friends.len();
-            let query = if n > 5 { self.friend_search.trim().to_lowercase() } else { String::new() };
-            let mut friends = self.book.friends.clone();
-            friends.sort_by_key(|f| (!friends::is_online(self.friend_last_seen.get(&f.id).copied(), now, n), f.name.to_lowercase()));
-            let mut selected = None;
-            ui.spacing_mut().item_spacing.y = 6.0;
-            for f in friends.iter().filter(|f| f.name.to_lowercase().contains(&query)) {
-                let profile = self.book.profiles.get(&f.id).cloned().unwrap_or_default();
-                let online = friends::is_online(self.friend_last_seen.get(&f.id).copied(), now, n);
-                let on = self.broadcast_target == Some(f.id);
-                let pl = pal();
-                egui::Frame::new()
-                    .fill(if on { pl.accent_soft } else { pl.field })
-                    .stroke(if on { Stroke::new(1.5, pl.accent_text) } else { Stroke::new(1.0, pl.border) })
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            crate::profileui::avatar(ui, &profile, ("broadcast", f.id), 36.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(RichText::new(&f.name).font(bold(14.0)));
-                                ui.label(
-                                    RichText::new(if online { "В сети" } else { "Не в сети — приглашение подождёт 15 минут" })
-                                        .color(if online { c_green() } else { c_muted() })
-                                        .size(12.0),
-                                );
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if on {
-                                    ui.label(RichText::new("Выбран").font(bold(13.0)).color(pl.accent_text));
-                                } else if ui.button("Выбрать").clicked() {
-                                    selected = Some(f.id);
-                                }
-                            });
-                        });
-                    });
-            }
-            if let Some(id) = selected {
-                self.broadcast_target = Some(id);
-                self.start_error = None;
-            }
-        });
-    }
-
     fn host_page(&mut self, ui: &mut egui::Ui) {
         if let Some(b) = self.tab_busy(lg::Tab::Host) {
             page_head(ui, Ico::Monitor, "Транслировать экран", "Сейчас занято другим");
@@ -4370,7 +4269,7 @@ impl GuiApp {
             } else if self.host.as_ref().is_some_and(|s| s.active()) {
                 "Идёт подключение"
             } else {
-                "Выберите, кому и что показать, и нажмите «Начать трансляцию»"
+                "Выберите зрителя и источник видео"
             },
         );
 
@@ -4379,10 +4278,10 @@ impl GuiApp {
         }
         let Some(s) = &mut self.host else {
             section(ui, |ui| {
-                ui.label(RichText::new("Что транслировать").font(bold(15.0)));
+
                 // The cards give way so that quality and the start button stay on the screen (at 1024x740 and up).
-                let room = ui.ctx().content_rect().height() - 32.0 - HOST_FIXED_H - 64.0 - 150.0;
-                self.pick_source_h(ui, room.clamp(170.0, 352.0));
+                let room = ui.ctx().content_rect().height() - HOST_FIXED_H;
+                self.pick_source_h(ui, room.clamp(208.0, 400.0));
             });
             if let Some(e) = &self.start_error {
                 error_text(ui, e);
@@ -4392,7 +4291,21 @@ impl GuiApp {
                 self.page = Page::Settings;
             }
             let ready = self.manual_broadcast || self.broadcast_target.is_some();
-            if big_button_i(ui, Some(Ico::Play), "Начать трансляцию", c_accent(), !self.monitors.is_empty() && ready) {
+            let matches_filter = match self.thumbs.filter {
+                1 => !matches!(self.choice,Choice::Window(_)),
+                2 => matches!(self.choice,Choice::Window(_)),
+                _ => true,
+            };
+            if !matches_filter {
+                ui.label(RichText::new("Нажмите на нужную карточку, чтобы выбрать источник.").color(c_muted()));
+            }
+            let available = match self.choice {
+                Choice::Screen => !self.monitors.is_empty(),
+                Choice::Monitor(i) => i < self.monitors.len(),
+                Choice::Window(hwnd) => self.windows.iter().any(|w|w.hwnd==hwnd),
+            };
+            if !available { error_text(ui,"Выбранное окно недоступно. Выберите другой источник."); }
+            if big_button_i(ui, Some(Ico::Play), "Начать трансляцию", c_accent(), !self.monitors.is_empty() && ready && available && matches_filter) {
                 let ctx = ui.ctx().clone();
                 if let Some(id) = self.broadcast_target { self.start_inviting_friend(&ctx, id); }
                 else { self.start_host(&ctx); }
@@ -4483,6 +4396,7 @@ impl GuiApp {
                     switch(ui, &mut self.audio_prefs.exclude_voice, "Не передавать звук Discord").on_hover_text("Иначе зритель услышит себя с эхом");
                 });
                 if self.audio_prefs != before {
+                    save_audio_prefs(self.audio_prefs);
                     s.proc.send(&self.audio_prefs.line());
                 }
             }
@@ -4588,6 +4502,27 @@ impl GuiApp {
         }
     }
 
+    fn watch_actions(&mut self, request: Option<[u8; 16]>, cancel: Option<[u8; 16]>) {
+        if let Some(id) = cancel {
+            let nonce = self.watch_post.as_ref().filter(|(i, _)| *i == id).map(|(_, n)| n.clone())
+                .or_else(|| self.watch_sent.get(&id).map(|(n, _)| n.clone()));
+            if let Some(nonce) = nonce {
+                self.watch_sent.entry(id).or_insert((nonce.clone(), Instant::now()));
+                self.watch_cancel_wait = Some((id, nonce));
+                self.friend_ok = Some("Отменяем запрос…".into());
+                self.friend_error = None;
+            }
+        }
+        if let Some(id) = request {
+            if let Some((msg, nonce)) = self.book.request_watch(&id, unix_now()) {
+                self.friend_ok = None;
+                self.friend_error = None;
+                self.spawn_friend_post(msg.topic, msg.body, "Запрос отправлен. Друг выберет экран и пришлёт приглашение.".into());
+                self.watch_post = Some((id, nonce));
+            }
+        }
+    }
+
     fn watch_friend_picker(&mut self, ui: &mut egui::Ui) {
         if self.book.friends.len() > 5 {
             ui.add(egui::TextEdit::singleline(&mut self.friend_search).hint_text("Найти друга").desired_width(f32::INFINITY));
@@ -4614,32 +4549,17 @@ impl GuiApp {
             section(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     crate::profileui::avatar(ui, &profile, ("watch", f.id), 40.0);
-                    ui.label(RichText::new(&f.name).font(bold(15.0)));
+                    ui.add(egui::Label::new(RichText::new(source::ellipsize(&f.name,28)).font(bold(15.0))).truncate()).on_hover_text(&f.name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if ui.add_enabled(retry == 0 && !sent && !sending && !cancelling && self.friend_post.is_none(), egui::Button::new(if sending { "Отправляем…" } else if sent { "Ожидаем друга" } else { "Попросить трансляцию" })).clicked() { request = Some(f.id); }
                     if sent || sending {
                         if ui.add_enabled(!cancelling && self.watch_cancel_wait.is_none() && self.watch_cancel_post.is_none(), egui::Button::new(if cancelling { "Отменяем…" } else { "Отменить запрос" })).clicked() { cancel = Some(f.id); }
                     }
+                    });
                 });
             });
         }
-        if let Some(id) = cancel {
-            let nonce = self.watch_post.as_ref().filter(|(i, _)| *i == id).map(|(_, n)| n.clone())
-                .or_else(|| self.watch_sent.get(&id).map(|(n, _)| n.clone()));
-            if let Some(nonce) = nonce {
-                self.watch_sent.entry(id).or_insert((nonce.clone(), Instant::now()));
-                self.watch_cancel_wait = Some((id, nonce));
-                self.friend_ok = Some("Отменяем запрос…".into());
-                self.friend_error = None;
-            }
-        }
-        if let Some(id) = request {
-            if let Some((msg, nonce)) = self.book.request_watch(&id, unix_now()) {
-                self.friend_ok = None;
-                self.friend_error = None;
-                self.spawn_friend_post(msg.topic, msg.body, "Запрос отправлен. Друг выберет экран и пришлёт приглашение.".into());
-                self.watch_post = Some((id, nonce));
-            }
-        }
+        self.watch_actions(request, cancel);
         ui.label(RichText::new("Друг сам подтвердит запуск и выберет, что показать. Для запросов нужна новая версия у обоих.").color(c_muted()).size(12.0));
         ui.add_space(8.0);
     }
@@ -4678,7 +4598,7 @@ impl GuiApp {
             return;
         }
         let live = self.join.as_ref().is_some_and(|s| s.connected && s.active());
-        page_head(ui, Ico::Eye, "Смотреть", if live { "Вы смотрите трансляцию" } else { "Введите код трансляции или попросите друга начать её" });
+        page_head(ui, Ico::Watch, "Смотреть", if live { "Вы смотрите трансляцию" } else { "" });
 
         if let Some(s) = &mut self.join {
             if s.connected && !s.ended {
@@ -4688,7 +4608,24 @@ impl GuiApp {
                 }
                 section(ui, |ui| {
                     status_head(ui, s, "Идёт просмотр");
-                    ui.label(RichText::new("Окно просмотра открыто. F11 или двойной клик — полный экран.").color(c_muted()).size(14.0));
+                    drive_preview(ui.ctx(), self.show_preview, s);
+                    if self.show_preview {
+                        if let Some(texture)=&s.preview_tex {
+                            let size=texture.size_vec2();
+                            let scale=(ui.available_width()/size.x).min(260./size.y);
+                            ui.vertical_centered(|ui|ui.add(egui::Image::new((texture.id(),size*scale)).corner_radius(10)));
+                        }
+                    }
+                    ui.horizontal(|ui|{
+                        if ui.button("Открыть окно").clicked(){ s.proc.send("RAISE"); }
+                        if let Some(mute)=s.viewer_muted{
+                            if ui.button(if mute {"Включить звук"}else{"Выключить звук"}).clicked(){s.proc.send("MUTE");}
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                            ui.label(RichText::new(&s.video_info).font(bold(15.)).color(pal().accent_text));
+                        });
+                    });
+                    ui.label(RichText::new("Полный экран — F или F11. Режим просмотра — F3.").color(c_muted()).size(14.0));
                     fold(ui, "Подробности", |ui| {
                         ui.label(RichText::new(if s.stats.is_empty() { "собираю статистику..." } else { &s.stats }).color(c_muted()));
                         if !s.diag.is_empty() {
@@ -4748,20 +4685,47 @@ impl GuiApp {
         }
         if self.join.is_none() {
             self.rejoin_card(ui);
-            if !self.book.friends.is_empty() {
-                group_label(ui, "Попросить у друга");
-                self.watch_friend_picker(ui);
-                group_label(ui, "Или по коду");
+            if let Some(tab)=studio::tabs(ui,"watch",&[(Ico::Copy,"По коду"),(Ico::Friends,"У друга")],self.watch_tab){
+                self.watch_tab=tab;
             }
-            self.join_code_form(ui);
-            if self.book.friends.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Добавьте друга во вкладке «Друзья» — и сможете просить трансляцию без кодов.").color(c_muted()).size(13.0))
-                });
+            ui.add_space(6.);
+            if self.watch_tab==1 {
+                studio::modes(ui,&mut self.game);
+                ui.add_space(8.);
+                group_label(ui,"Попросить показ");
+                self.watch_friend_picker(ui);
+            } else {
+                self.join_code_form(ui);
             }
             return;
         }
         self.join_code_form(ui);
+    }
+
+    fn viewer_options(&mut self, ui:&mut egui::Ui) {
+        if switch(ui, &mut self.fullscreen, "Открыть на весь экран").changed(){
+            crate::volume::write_setting("viewer_fullscreen", if self.fullscreen {"1"}else{"0"});
+        }
+        ui.label(RichText::new("Колесо мыши в окне просмотра").font(bold(14.0)));
+        let wheel = [("Масштаб", "приближает к указателю", 1), ("Громкость", "шаг 5%", 0)];
+        if let Some(v) = segmented(ui, &wheel, self.wheel_zoom as u32) {
+            self.wheel_zoom = v == 1;
+            crate::volume::write_setting("viewer_wheel", if self.wheel_zoom { "zoom" } else { "volume" });
+        }
+        ui.label(
+            RichText::new("С зажатым Ctrl колесо делает второе действие. Увеличенную картинку можно двигать левой кнопкой мыши.")
+                .color(c_muted())
+                .size(12.5),
+        );
+        ui.add_space(4.0);
+        if switch(ui, &mut self.on_top, "Окно просмотра поверх всех окон").changed() {
+            crate::volume::write_setting("viewer_on_top", if self.on_top { "1" } else { "0" });
+        }
+        ui.label(
+            RichText::new("Окно трансляции остаётся сверху, даже когда вы переключаетесь на другие окна. Во время просмотра: клавиша T.")
+                .color(c_muted())
+                .size(12.5),
+        );
     }
 
     fn join_code_form(&mut self, ui: &mut egui::Ui) {
@@ -4778,7 +4742,7 @@ impl GuiApp {
                         self.input = crate::guilogic::clean_code(&t);
                     }
                 }
-                let enter = code_input(ui, &mut self.input, "код: K7QM-X2PD (beta) или длинный H…");
+                let enter = code_input(ui, &mut self.input, "Короткий или длинный код от друга");
                 if let Some(e) = self.join.as_ref().and_then(|s| s.bad_code.as_ref()) {
                     error_text(ui, e);
                 }
@@ -4792,50 +4756,14 @@ impl GuiApp {
                 }
             });
             if self.join.is_none() {
-                section(ui, |ui| {
-                    ui.label(RichText::new("Режим").font(bold(16.0)));
-                    let items = [("Кино", "звук и губы совпадают", 0), ("Игра", "минимальная задержка", 1)];
-                    if let Some(v) = segmented(ui, &items, self.game as u32) {
-                        self.game = v == 1;
-                        crate::volume::write_setting("viewer_mode", if self.game { "game" } else { "movie" });
-                    }
-                    ui.label(
-                        RichText::new(if self.game {
-                            "Картинка показывается сразу (задержка ~0,01 с вместо ~0,12 с), звук отстаёт примерно на 0,06 с. Для игр."
-                        } else {
-                            "Картинка ждёт звук — идеально для фильмов. Задержка около 0,1 с."
-                        })
-                        .color(c_muted())
-                        .size(12.5),
-                    );
-                    ui.label(RichText::new("Переключить во время просмотра: F3").color(c_muted()).size(12.5));
-                });
-                fold(ui, "Дополнительно", |ui| {
-                    switch(ui, &mut self.fullscreen, "Открыть на весь экран");
-                    ui.label(RichText::new("Колесо мыши в окне просмотра").font(bold(14.0)));
-                    let wheel = [("Масштаб", "приближает к указателю", 1), ("Громкость", "шаг 5%", 0)];
-                    if let Some(v) = segmented(ui, &wheel, self.wheel_zoom as u32) {
-                        self.wheel_zoom = v == 1;
-                        crate::volume::write_setting("viewer_wheel", if self.wheel_zoom { "zoom" } else { "volume" });
-                    }
-                    ui.label(
-                        RichText::new("С зажатым Ctrl колесо делает второе действие. Увеличенную картинку можно двигать левой кнопкой мыши.")
-                            .color(c_muted())
-                            .size(12.5),
-                    );
-                    ui.add_space(4.0);
-                    if switch(ui, &mut self.on_top, "Окно просмотра поверх всех окон").changed() {
-                        crate::volume::write_setting("viewer_on_top", if self.on_top { "1" } else { "0" });
-                    }
-                    ui.label(
-                        RichText::new("Окно трансляции остаётся сверху, даже когда вы переключаетесь на другие окна. Во время просмотра: клавиша T.")
-                            .color(c_muted())
-                            .size(12.5),
-                    );
+                studio::modes(ui,&mut self.game);
+                ui.add_space(6.);
+                section_pad(ui,12,|ui|{
+                    fold(ui,"Окно и колесо мыши",|ui|self.viewer_options(ui));
                 });
             }
             if !checking {
-                go |= big_button_i(ui, Some(Ico::Eye), "Смотреть", c_accent(), !self.input.trim().is_empty());
+                go |= big_button_i(ui, Some(Ico::Play), "Смотреть", c_accent(), !self.input.trim().is_empty());
             }
             if go && !self.input.trim().is_empty() {
                 if let Some(s) = &mut self.join {

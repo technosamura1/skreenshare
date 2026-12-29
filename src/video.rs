@@ -93,16 +93,19 @@ pub struct Encoder {
     ctx: *mut AVCodecContext,
     /// BGRA frame the caller draws into (`input()`), always the size of the captured picture.
     frame: *mut AVFrame,
-    /// Software path only: YUV 4:2:0 picture at the (possibly smaller) encoded size, and BGRA -> YUV converter.
+    /// Software encoders and high-refresh NVENC: YUV 4:2:0 picture at the (possibly smaller) encoded size, and BGRA -> YUV converter.
     yuv: *mut AVFrame,
     sws: *mut SwsContext,
     pkt: *mut AVPacket,
     pts: i64,
+    // Hardware encoders may return an earlier frame, or no packet yet.
+    stamps: [Option<crate::media_clock::Stamp>; 64],
     /// Frame rate the encoder runs at (software encoding may be limited to 30).
     pub fps: u32,
     pub width: u32,
     pub height: u32,
     pub backend: Backend,
+    pub pipelined: bool,
     #[allow(dead_code)]
     pub codec: Codec,
     /// Size of the encoded picture (differs from `width`x`height` when software encoding scales down).
@@ -192,26 +195,49 @@ impl Encoder {
 
     fn alloc_input(cfg: &EncoderConfig) -> Result<*mut AVFrame> {
         unsafe {
-            let frame = av_frame_alloc();
+            let mut frame = av_frame_alloc();
+            if frame.is_null() { bail!("av_frame_alloc(BGRA)"); }
             (*frame).format = AVPixelFormat::AV_PIX_FMT_BGRA as i32;
             (*frame).width = cfg.width as i32;
             (*frame).height = cfg.height as i32;
-            check(av_frame_get_buffer(frame, 64), "av_frame_get_buffer")?;
+            if let Err(e) = check(av_frame_get_buffer(frame, 64), "av_frame_get_buffer") {
+                av_frame_free(&mut frame);
+                return Err(e);
+            }
             Ok(frame)
         }
     }
 
     fn new_nvenc(cfg: &EncoderConfig) -> std::result::Result<Encoder, String> {
+        // One outstanding frame overlaps NVENC with capture. Slow modes keep zero queueing.
+        let pipeline = cfg.fps >= 120 && std::env::var("SS_PIPE").as_deref() != Ok("0");
+        let size = cfg.width as u64 * cfg.height as u64;
+        let nv12 = match std::env::var("SS_NV12").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => pipeline && size <= 1920 * 1080 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8),
+        };
+        match Self::open_nvenc(cfg, nv12, pipeline) {
+            Err(e) if nv12 || pipeline => {
+                eprintln!("NVENC: {e}, повтор без конвейера");
+                Self::open_nvenc(cfg, false, false)
+            }
+            other => other,
+        }
+    }
+
+    fn open_nvenc(cfg: &EncoderConfig, nv12: bool, pipeline: bool) -> std::result::Result<Encoder, String> {
         unsafe {
             let codec = avcodec_find_encoder_by_name(c"hevc_nvenc".as_ptr());
             if codec.is_null() {
                 return Err("в FFmpeg нет hevc_nvenc".into());
             }
             let ctx = avcodec_alloc_context3(codec);
+            if ctx.is_null() { return Err("avcodec_alloc_context3(NVENC)".into()); }
             let c = &mut *ctx;
             c.width = cfg.width as i32;
             c.height = cfg.height as i32;
-            c.pix_fmt = AVPixelFormat::AV_PIX_FMT_BGRA;
+            c.pix_fmt = if nv12 { AVPixelFormat::AV_PIX_FMT_NV12 } else { AVPixelFormat::AV_PIX_FMT_BGRA };
             set_common(c, cfg, cfg.fps, cfg.bitrate);
 
             let mut opts: *mut AVDictionary = ptr::null_mut();
@@ -221,7 +247,7 @@ impl Encoder {
                 (c"tune", c"ull"),
                 (c"rc", c"cbr"),
                 (c"zerolatency", c"1"),
-                (c"delay", c"0"),
+                (c"delay", if pipeline { c"2" } else { c"0" }),
                 (c"forced-idr", c"1"),
                 (c"no-scenecut", c"1"),
             ] {
@@ -238,29 +264,54 @@ impl Encoder {
                 return Err(why);
             }
             let gpu = encsel::parse_nv_log(&log).gpus.first().cloned();
-            let frame = Self::alloc_input(cfg).map_err(|e| format!("{e:#}"))?;
-            Ok(Encoder {
+            let frame = Self::alloc_input(cfg).map_err(|e| {
+                let mut ctx = ctx;
+                avcodec_free_context(&mut ctx);
+                format!("{e:#}")
+            })?;
+            let mut enc = Encoder {
                 ctx,
                 frame,
                 yuv: ptr::null_mut(),
                 sws: ptr::null_mut(),
                 pkt: av_packet_alloc(),
                 pts: 0,
+                stamps: [None; 64],
                 fps: cfg.fps,
                 width: cfg.width,
                 height: cfg.height,
                 backend: Backend::Nvenc,
+                pipelined: pipeline,
                 codec: Codec::Hevc,
                 out_w: cfg.width,
                 out_h: cfg.height,
                 label: format!(
-                    "Кодирование: видеокарта NVENC (HEVC){} · {}x{}",
+                    "Кодирование: видеокарта NVENC (HEVC){} · {}x{}{}{}",
                     gpu.map(|g| format!(", {g}")).unwrap_or_default(),
                     cfg.width,
-                    cfg.height
+                    cfg.height,
+                    if pipeline { " · конвейер" } else { "" },
+                    if nv12 { " · NV12" } else { "" }
                 ),
                 max_mbps: None,
-            })
+            };
+            if enc.pkt.is_null() { return Err("av_packet_alloc".into()); }
+            if nv12 {
+                // Feed NVENC native 4:2:0 planes. No CUDA colour conversion competing with a game.
+                let (w, h) = (cfg.width as i32, cfg.height as i32);
+                enc.yuv = av_frame_alloc();
+                if enc.yuv.is_null() { return Err("av_frame_alloc(NV12)".into()); }
+                (*enc.yuv).format = AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+                (*enc.yuv).width = w;
+                (*enc.yuv).height = h;
+                check(av_frame_get_buffer(enc.yuv, 32), "av_frame_get_buffer(NV12)").map_err(|e| e.to_string())?;
+                enc.sws = sws_getContext(w,h,AVPixelFormat::AV_PIX_FMT_BGRA,w,h,AVPixelFormat::AV_PIX_FMT_NV12,
+                    2,ptr::null_mut(),ptr::null_mut(),ptr::null());
+                if enc.sws.is_null() { return Err("sws_getContext(NV12)".into()); }
+                let matrix = sws_getCoefficients(SWS_CS_ITU709 as i32);
+                check(sws_setColorspaceDetails(enc.sws, matrix, 1, matrix, 0, 0, 1 << 16, 1 << 16), "BT.709").map_err(|e| e.to_string())?;
+            }
+            Ok(enc)
         }
     }
 
@@ -353,10 +404,12 @@ impl Encoder {
                 sws,
                 pkt: av_packet_alloc(),
                 pts: 0,
+                stamps: [None; 64],
                 fps: plan.fps,
                 width: cfg.width,
                 height: cfg.height,
                 backend,
+                pipelined: false,
                 codec: Codec::H264,
                 out_w: plan.width,
                 out_h: plan.height,
@@ -397,12 +450,17 @@ impl Encoder {
     }
 
     pub fn encode(&mut self, force_key: bool, mut out: impl FnMut(&[u8], bool)) -> Result<()> {
+        self.encode_timed(force_key, None, |d, k, _| out(d, k))
+    }
+
+    pub fn encode_timed(&mut self, force_key: bool, stamp: Option<crate::media_clock::Stamp>,
+                        mut out: impl FnMut(&[u8], bool, Option<crate::media_clock::Stamp>)) -> Result<()> {
         unsafe {
             let send = if !self.yuv.is_null() {
                 check(av_frame_make_writable(self.yuv), "av_frame_make_writable")?;
                 let s = [(*self.frame).data[0] as *const u8, ptr::null(), ptr::null(), ptr::null()];
                 let ss = [(*self.frame).linesize[0], 0, 0, 0];
-                sws_scale(
+                let rows = sws_scale(
                     self.sws,
                     s.as_ptr(),
                     ss.as_ptr(),
@@ -411,10 +469,12 @@ impl Encoder {
                     (*self.yuv).data.as_ptr() as *const *mut u8,
                     (*self.yuv).linesize.as_ptr(),
                 );
+                if rows != self.out_h as i32 { bail!("sws_scale: {rows} / {} rows", self.out_h); }
                 self.yuv
             } else {
                 self.frame
             };
+            self.stamps[self.pts as usize % self.stamps.len()] = stamp;
             (*send).pts = self.pts;
             self.pts += 1;
             (*send).pict_type =
@@ -427,7 +487,12 @@ impl Encoder {
                 }
                 check(r, "avcodec_receive_packet")?;
                 let p = &*self.pkt;
-                out(std::slice::from_raw_parts(p.data, p.size as usize), p.flags & AV_PKT_FLAG_KEY as i32 != 0);
+                let stamp = if (0..self.pts).contains(&p.pts) && self.pts - p.pts <= self.stamps.len() as i64 {
+                    self.stamps[p.pts as usize % self.stamps.len()]
+                } else {
+                    None
+                };
+                out(std::slice::from_raw_parts(p.data, p.size as usize), p.flags & AV_PKT_FLAG_KEY as i32 != 0, stamp);
                 av_packet_unref(self.pkt);
             }
         }

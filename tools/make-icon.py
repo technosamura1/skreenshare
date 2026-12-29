@@ -2,47 +2,19 @@
 """Draws the screenshare logo and writes everything the build needs into assets/:
 icon.png (256), icon.ico (16..256), icon128.rgba (window icon, raw RGBA) and icon.res (Win32 resources for the exe).
 Run: python3 tools/make-icon.py   (needs Pillow)."""
-import io, struct, math
-from PIL import Image, ImageDraw, ImageFilter
+import io, struct
+from PIL import Image, ImageDraw
 
 S = 1024  # drawn big, shrunk with LANCZOS = clean edges
 
-def lerp(a, b, t): return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
-
 def draw():
-    # rounded square with a diagonal blue -> violet gradient
-    grad = Image.new("RGB", (S, S))
-    px = grad.load()
-    c0, c1 = (0x3b, 0x82, 0xf6), (0x8b, 0x5c, 0xf6)
-    for y in range(S):
-        for x in range(S):
-            px[x, y] = lerp(c0, c1, (x + y) / (2 * S - 2))
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((16, 16, S - 17, S - 17), radius=230, fill=255)
+    """Two overlapping displays, matching the launcher mark at taskbar sizes."""
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    img.paste(grad, (0, 0), mask)
-    # soft highlight on the top edge
-    hl = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    ImageDraw.Draw(hl).rounded_rectangle((16, 16, S - 17, S // 2), radius=230, fill=(255, 255, 255, 34))
-    hl.putalpha(Image.composite(hl.getchannel("A"), Image.new("L", (S, S), 0), mask))
-    img = Image.alpha_composite(img, hl)
     d = ImageDraw.Draw(img)
-    white = (255, 255, 255, 255)
-    # monitor: rounded frame, stand
-    d.rounded_rectangle((190, 250, 834, 660), radius=60, outline=white, width=44)
-    d.rounded_rectangle((470, 690, 554, 780), radius=10, fill=white)
-    d.rounded_rectangle((350, 770, 674, 822), radius=26, fill=white)
-    # "broadcast" arcs inside the screen, from a dot at the lower left
-    cx, cy = 318, 585
-    d.ellipse((cx - 36, cy - 36, cx + 36, cy + 36), fill=white)
-    for r in (115, 200, 285):
-        box = (cx - r, cy - r, cx + r, cy + r)
-        d.arc(box, 270, 360, fill=white, width=40)
-        # round caps
-        for ang in (270, 360):
-            a = math.radians(ang)
-            x, y = cx + r * math.cos(a), cy + r * math.sin(a)
-            d.ellipse((x - 20, y - 20, x + 20, y + 20), fill=white)
+    d.rounded_rectangle((28, 28, 996, 996), radius=228, fill="#171F32")
+    d.rounded_rectangle((114, 221, 786, 694), radius=88, outline="#8E99FF", width=68)
+    d.rounded_rectangle((238, 330, 927, 818), radius=90, fill="#5B65ED", outline="#AFB8FF", width=54)
+    d.polygon([(510, 441), (510, 707), (727, 574)], fill="white")
     return img
 
 big = draw()

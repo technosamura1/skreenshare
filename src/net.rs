@@ -31,6 +31,8 @@ pub const PT_ANACK: u8 = 0xA6;
 /// Client -> host: what this viewer understands (sent about once a second): flags u8, bit 0 = Opus audio.
 pub const PT_CAPS: u8 = 0xA7;
 pub const CAP_OPUS: u8 = 1;
+/// Accept an optional SSM1 prefix on a reassembled video access unit.
+pub const CAP_MEDIA_CLOCK: u8 = 8;
 /// The viewer understands PT_CTRL / PT_RUMBLE and may send PT_INPUT (remote control, v0.11.0).
 pub const CAP_INPUT: u8 = 2;
 /// Remote control (see inputproto.rs): viewer -> host input state, host -> viewer permission and driver state,
@@ -371,12 +373,21 @@ pub fn bind_socket() -> Result<UdpSocket> {
 /// `nic`: send and receive only through this adapter (see `open_and_discover`).
 fn bind_socket_on(nic: Option<&Nic>) -> Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    // Big buffers matter: a keyframe is hundreds of datagrams arriving back to back.
-    let _ = s.set_recv_buffer_size(16 << 20);
-    let _ = s.set_send_buffer_size(8 << 20);
     let ip = nic.map_or(Ipv4Addr::UNSPECIFIED, |n| n.ip);
-    s.bind(&SocketAddr::from((ip, 0)).into())?;
+    // The system picks the port; a few tries so that it is not one a DPI-bypass tool rewrites (see below).
+    let mut tries = 0;
+    let s = loop {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        // Big buffers matter: a keyframe is hundreds of datagrams arriving back to back.
+        let _ = s.set_recv_buffer_size(16 << 20);
+        let _ = s.set_send_buffer_size(8 << 20);
+        s.bind(&SocketAddr::from((ip, 0)).into())?;
+        let port = s.local_addr().ok().and_then(|a| a.as_socket()).map_or(0, |a| a.port());
+        tries += 1;
+        if !port_is_intercepted(port) || tries >= 16 {
+            break s;
+        }
+    };
     #[cfg(not(lossim))]
     if let Some(n) = nic {
         // Bound to the adapter's address *and* told to send through it: a VPN's catch-all route can't take it.
@@ -386,6 +397,14 @@ fn bind_socket_on(nic: Option<&Nic>) -> Result<UdpSocket> {
         unsafe { setsockopt(SOCKET(s.as_raw_socket() as usize), IPPROTO_IP.0, IP_UNICAST_IF, Some(&idx)) };
     }
     Ok(s.into())
+}
+
+/// Ports that DPI-bypass tools (zapret / winws and the like, common next to Discord) watch and rewrite: QUIC,
+/// Discord's voice ranges and their "game" port. Our stream on such a port would get fake packets mixed into it
+/// and, with the wrong settings, be damaged; the system's free ports only rarely land here, but it costs nothing
+/// to step aside.
+pub fn port_is_intercepted(port: u16) -> bool {
+    matches!(port, 12 | 443) || (19294..=19344).contains(&port) || (50000..=50100).contains(&port)
 }
 
 /// A real network adapter with a way to the internet (Ethernet / Wi-Fi with a gateway).
@@ -884,6 +903,20 @@ mod tests {
         assert_eq!(t.len(), 36);
         // CGNAT (100.64/10) addresses are not reachable from outside either.
         assert!(spray_targets(&["100.70.1.1:4000".parse().unwrap()]).is_empty());
+    }
+
+    #[test]
+    fn our_socket_stays_off_the_ports_dpi_tools_rewrite() {
+        for p in [12u16, 443, 19294, 19302, 19344, 50000, 50050, 50100] {
+            assert!(port_is_intercepted(p), "{p}");
+        }
+        for p in [0u16, 3478, 19293, 19345, 49999, 50101, 56935, 65352] {
+            assert!(!port_is_intercepted(p), "{p}");
+        }
+        for _ in 0..40 {
+            let s = bind_socket().unwrap();
+            assert!(!port_is_intercepted(s.local_addr().unwrap().port()));
+        }
     }
 
     #[test]

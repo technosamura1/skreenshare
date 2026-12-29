@@ -40,6 +40,45 @@ pub fn effective(host: u16, viewer: u16, win_h: u16) -> u16 {
     ceiling.min(wish)
 }
 
+/// High-refresh Auto favours motion. Only intervene if *both* ends
+/// selected Auto. Explicit limits and a viewer's quality override still win.
+#[derive(Default)]
+pub struct MotionAuto {
+    reduced: bool,
+    slow: u8,
+    fast: u8,
+}
+
+impl MotionAuto {
+    pub fn limit(&self, host: u16, viewer: u16, win_h: u16, fps: u32) -> u16 {
+        let limit = effective(host, viewer, win_h);
+        if fps >= 120 && host == AUTO && viewer == AUTO {
+            limit.min(if self.reduced { 720 } else { 1080 })
+        } else {
+            limit
+        }
+    }
+
+    /// Repeated deadline misses matter even if enough cheap frames hide them in the mean.
+    pub fn observe(&mut self, mean: f64, overruns: f64, active: bool) {
+        let cost = if overruns >= 0.25 && mean >= 0.70 { mean.max(1.0) }
+            else if overruns >= 0.05 { mean.max(0.55) } else { mean };
+        self.sample(cost, active);
+    }
+
+    /// One 5 s sample, normalized by the frame budget. Two busy intervals
+    /// to reduce, six comfortable ones before trying full HD again.
+    pub fn sample(&mut self, cost: f64, active: bool) {
+        self.slow = if active && cost >= 0.95 { self.slow.saturating_add(1) } else { 0 };
+        self.fast = if active && cost < 0.55 { self.fast.saturating_add(1) } else { 0 };
+        if self.slow >= 2 {
+            self.reduced = true;
+        } else if self.fast >= 6 {
+            self.reduced = false;
+        }
+    }
+}
+
 /// Size of a `w`x`h` picture under the height `limit`: unchanged when it fits, otherwise shrunk keeping the aspect
 /// ratio. Both sides stay even (the encoders need that).
 pub fn fit(w: u32, h: u32, limit: u16) -> (u32, u32) {
@@ -82,6 +121,39 @@ pub fn decode(body: &[u8]) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_auto_avoids_flapping_and_respects_manual_choices() {
+        let mut m = MotionAuto::default();
+        assert_eq!(m.limit(AUTO, AUTO, 1440, 60), 1440);
+        assert_eq!(m.limit(AUTO, AUTO, 1440, 120), 1080);
+        m.sample(1.2, true);
+        m.sample(0.1, false);
+        m.sample(1.2, true);
+        assert_eq!(m.limit(AUTO, AUTO, 1440, 120), 1080);
+        m.sample(1.0, true);
+        assert_eq!(m.limit(AUTO, AUTO, 1440, 120), 720);
+        assert_eq!(m.limit(AUTO, 1440, 1440, 120), 1440);
+        assert_eq!(m.limit(1080, AUTO, 1440, 120), 1080);
+        for _ in 0..5 {
+            m.sample(0.45, true);
+        }
+        assert_eq!(m.limit(AUTO, AUTO, 1440, 120), 720);
+        m.sample(0.5, true);
+        assert_eq!(m.limit(AUTO, AUTO, 1440, 120), 1080);
+    }
+
+    #[test]
+    fn deadline_misses_reduce_auto_but_never_override_the_viewer() {
+        let mut m = MotionAuto::default();
+        for _ in 0..2 { m.observe(0.8,0.3,true); }
+        assert_eq!(m.limit(AUTO,AUTO,1080,120),720);
+        assert_eq!(m.limit(AUTO,NATIVE,1080,120),NATIVE);
+        for _ in 0..10 { m.observe(0.47,0.07,true); }
+        assert_eq!(m.limit(AUTO,AUTO,1080,120),720);
+        for _ in 0..6 { m.observe(0.47,0.02,true); }
+        assert_eq!(m.limit(AUTO,AUTO,1080,120),1080);
+    }
 
     #[test]
     fn auto_follows_the_window_and_stops_at_1440() {
